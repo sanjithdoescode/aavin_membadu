@@ -624,7 +624,7 @@ export function DashboardShell({
   const sidebarProps = { brand, navigation, secondaryNavigation, footer: sidebarFooter, activeItemId: activeItem, navigationLabel };
 
   const renderHeader = (tabList?: ReactNode) => (
-    <header className="shrink-0">
+    <header className="shrink-0 border-t-[3px] border-t-[#278ecd] bg-(--obsidian-dashboard-shell-panel)">
       <div className="flex items-center justify-between gap-2 px-4 py-3.5">
         <div className="flex min-w-0 items-center gap-2">
           <DashboardButton
@@ -643,7 +643,7 @@ export function DashboardShell({
             {title}
           </Heading>
           {status && (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--obsidian-dashboard-shell-border-strong) bg-(--obsidian-dashboard-shell-muted) py-[3px] pl-[3px] pr-[6px] text-xs leading-none">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--obsidian-dashboard-shell-accent-border) bg-(--obsidian-dashboard-shell-accent-soft) py-[3px] pl-[3px] pr-[6px] text-xs font-medium leading-none text-(--obsidian-dashboard-shell-accent-text)">
               <span aria-hidden className={cn("relative flex size-3 items-center justify-center", statusToneClasses[statusTone])}>
                 <span className="absolute inset-0 rounded-full bg-current opacity-25" />
                 <span className="size-1.5 rounded-full bg-current" />
@@ -885,16 +885,27 @@ const SidebarContent = memo(function SidebarContent({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex shrink-0 items-center gap-2 border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-panel) p-3">
-        {brand.logo && <span className="flex size-8 shrink-0 items-center justify-center overflow-hidden">{brand.logo}</span>}
+      <div className="flex shrink-0 items-center gap-2.5 border-b border-[#1d6fa5]/40 bg-linear-to-r from-[#278ecd] to-[#1d6fa5] p-3 text-white">
+        {brand.logo && (
+          <span className="flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white/95 p-0.5 shadow-xs">
+            {brand.logo}
+          </span>
+        )}
         <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <span className="block truncate text-sm font-medium leading-none tracking-[-0.01em]">{brand.name}</span>
+          <span className="block truncate text-sm font-semibold leading-none tracking-[-0.01em] text-white">{brand.name}</span>
           {brand.description && (
-            <span className="block truncate text-xs leading-none text-(--obsidian-dashboard-shell-text-subtle)">{brand.description}</span>
+            <span className="block truncate text-xs leading-none text-white/85">{brand.description}</span>
           )}
         </div>
         {onClose && (
-          <DashboardButton ref={closeButtonRef} variant="ghost" size="icon" aria-label="Close navigation" onClick={onClose}>
+          <DashboardButton
+            ref={closeButtonRef}
+            variant="ghost"
+            size="icon"
+            aria-label="Close navigation"
+            onClick={onClose}
+            className="text-white hover:bg-white/15 hover:text-white"
+          >
             <X aria-hidden />
           </DashboardButton>
         )}
@@ -985,7 +996,7 @@ function NavItem({ item, isActive, isQuiet, pillId, onSelect }: NavItemProps) {
     },
     className: cn(
       "group relative flex h-8 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-2 text-sm font-medium leading-none outline-none",
-      "transition-[color,scale] duration-150 hover:text-(--obsidian-dashboard-shell-foreground) active:scale-[0.98] active:duration-75 focus-visible:ring-2 focus-visible:ring-(--obsidian-dashboard-shell-ring) data-[active=true]:text-(--obsidian-dashboard-shell-foreground)",
+      "transition-[color,scale] duration-150 hover:text-(--obsidian-dashboard-shell-foreground) active:scale-[0.98] active:duration-75 focus-visible:ring-2 focus-visible:ring-(--obsidian-dashboard-shell-ring) data-[active=true]:text-white data-[active=true]:hover:text-white",
       isQuiet ? "text-(--obsidian-dashboard-shell-text-subtle)" : "text-(--obsidian-dashboard-shell-text-muted)",
     ),
   };
@@ -996,20 +1007,33 @@ function NavItem({ item, isActive, isQuiet, pillId, onSelect }: NavItemProps) {
         <motion.span
           layoutId={pillId}
           aria-hidden
-          className="absolute inset-0 rounded-lg bg-(--obsidian-dashboard-shell-muted) shadow-(--obsidian-dashboard-shell-control-shadow)"
+          className="absolute inset-0 rounded-lg bg-[#278ecd] shadow-(--obsidian-dashboard-shell-accent-shadow)"
           transition={reduceMotion ? { duration: 0 } : PILL_SPRING}
         />
       )}
       {Icon ? (
-        <Icon aria-hidden className="relative size-4 shrink-0 text-(--obsidian-dashboard-shell-icon)" />
+        <Icon
+          aria-hidden
+          className={cn(
+            "relative size-4 shrink-0 transition-colors",
+            isActive ? "text-white" : "text-(--obsidian-dashboard-shell-icon)",
+          )}
+        />
       ) : item.color ? (
         <span aria-hidden className="relative flex size-4 shrink-0 items-center justify-center">
-          <span className="size-2 rounded-full" style={{ backgroundColor: item.color }} />
+          <span className={cn("size-2 rounded-full", isActive && "ring-2 ring-white/80")} style={{ backgroundColor: item.color }} />
         </span>
       ) : null}
       <span className="relative min-w-0 flex-1 truncate text-left">{item.label}</span>
       {item.count !== undefined && (
-        <span className="relative inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded-[5px] border-[0.5px] border-(--obsidian-dashboard-shell-border-strong) bg-(--obsidian-dashboard-shell-muted) px-1 text-[11px] font-normal leading-none tabular-nums text-(--obsidian-dashboard-shell-text-muted)">
+        <span
+          className={cn(
+            "relative inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded-[5px] border-[0.5px] px-1 text-[11px] font-normal leading-none tabular-nums transition-colors",
+            isActive
+              ? "border-white/30 bg-white/20 text-white"
+              : "border-(--obsidian-dashboard-shell-border-strong) bg-(--obsidian-dashboard-shell-muted) text-(--obsidian-dashboard-shell-text-muted)",
+          )}
+        >
           {item.count}
         </span>
       )}
@@ -1042,13 +1066,13 @@ function ShellTab({ item, isActive, pillId }: ShellTabProps) {
       onPointerEnter={(event) => {
         if (event.pointerType !== "touch") highlight?.show(event.currentTarget);
       }}
-      className="group relative grid h-7 cursor-pointer select-none place-items-center rounded-md px-2.5 text-xs leading-none text-(--obsidian-dashboard-shell-text-subtle) outline-none transition-[color,scale] duration-200 ease-[cubic-bezier(0.25,1,0.5,1)] hover:text-(--obsidian-dashboard-shell-foreground) focus-visible:ring-2 focus-visible:ring-(--obsidian-dashboard-shell-ring) active:scale-[0.97] active:duration-75 data-[state=active]:text-(--obsidian-dashboard-shell-foreground)"
+      className="group relative grid h-7 cursor-pointer select-none place-items-center rounded-md px-2.5 text-xs leading-none text-(--obsidian-dashboard-shell-text-subtle) outline-none transition-[color,scale] duration-200 ease-[cubic-bezier(0.25,1,0.5,1)] hover:text-(--obsidian-dashboard-shell-foreground) focus-visible:ring-2 focus-visible:ring-(--obsidian-dashboard-shell-ring) active:scale-[0.97] active:duration-75 data-[state=active]:text-white"
     >
       {isActive && (
         <motion.span
           layoutId={pillId}
           aria-hidden
-          className="absolute inset-0 rounded-md bg-(--obsidian-dashboard-shell-muted) shadow-(--obsidian-dashboard-shell-control-shadow)"
+          className="absolute inset-0 rounded-md bg-[#278ecd] shadow-(--obsidian-dashboard-shell-accent-shadow)"
           transition={reduceMotion ? { duration: 0 } : PILL_SPRING}
         />
       )}

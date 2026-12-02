@@ -60,7 +60,7 @@ function SortHeader({
         onClick={() => onSort(sortKey)}
         className={cn(
           "-mx-1.5 inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 outline-none transition-colors duration-150 hover:bg-(--obsidian-dashboard-shell-muted) hover:text-(--obsidian-dashboard-shell-foreground) focus-visible:ring-2 focus-visible:ring-(--obsidian-dashboard-shell-ring)",
-          isActive && "text-(--obsidian-dashboard-shell-foreground)",
+          isActive && "font-medium text-(--obsidian-dashboard-shell-accent-text)",
         )}
       >
         {label}
@@ -206,7 +206,7 @@ export function RecordsTable({
   return (
     <table className="w-full border-collapse text-left text-sm">
       <thead>
-        <tr className="border-y border-(--obsidian-dashboard-shell-border) text-xs text-(--obsidian-dashboard-shell-text-subtle)">
+        <tr className="border-y border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-sidebar) text-xs text-(--obsidian-dashboard-shell-text-subtle)">
           <th scope="col" className="w-10 py-2.5 pl-3 pr-0 @lg/table:pl-4">
             <ShellCheckbox ref={selectAllRef} checked={allSelected} onChange={onToggleAll} label="Select all records in view" />
           </th>
@@ -253,7 +253,7 @@ export function RecordsTable({
 
                 <td className={cell}>
                   <div className="flex min-w-0 items-center gap-2.5">
-                    <span className="inline-flex h-6 min-w-7 shrink-0 items-center justify-center rounded-md border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted) px-1.5 font-mono text-[11px] font-medium tabular-nums text-(--obsidian-dashboard-shell-text-muted)">
+                    <span className="inline-flex h-6 min-w-7 shrink-0 items-center justify-center rounded-md border border-(--obsidian-dashboard-shell-accent-border) bg-(--obsidian-dashboard-shell-accent-soft) px-1.5 font-mono text-[11px] font-medium tabular-nums text-(--obsidian-dashboard-shell-accent-text)">
                       #{r.sl_no}
                     </span>
                     <div className="flex min-w-0 flex-col gap-0.5">
@@ -294,7 +294,14 @@ export function RecordsTable({
 
                 <td className={cn(cell, hideBelow.lg)}>
                   <div className="flex flex-wrap items-center gap-1">
-                    <span className="inline-flex items-center rounded-md border border-(--obsidian-dashboard-shell-border-strong) bg-(--obsidian-dashboard-shell-muted) px-1.5 py-0.5 text-[11px] font-medium tabular-nums">
+                    <span
+                      className={cn(
+                        "inline-flex items-center rounded-md border px-1.5 py-0.5 text-[11px] font-medium tabular-nums",
+                        r.services_count > 0
+                          ? "border-(--obsidian-dashboard-shell-accent-border) bg-(--obsidian-dashboard-shell-accent-soft) text-(--obsidian-dashboard-shell-accent-text)"
+                          : "border-(--obsidian-dashboard-shell-border-strong) bg-(--obsidian-dashboard-shell-muted)",
+                      )}
+                    >
                       {r.services_count}/24
                     </span>
                     {activeServiceLabels.map((lbl) => (
