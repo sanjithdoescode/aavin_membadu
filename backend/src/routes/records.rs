@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Cursor,
     sync::Arc,
 };
@@ -15,8 +15,12 @@ use axum::{
 };
 use calamine::{open_workbook_auto_from_rs, Data, Reader};
 use chrono::Utc;
-use futures_util::TryStreamExt;
-use mongodb::bson::{doc, oid::ObjectId};
+use futures_util::{stream, StreamExt, TryStreamExt};
+use mongodb::{
+    bson::{doc, from_document, oid::ObjectId, Bson, Document},
+    options::{Collation, CollationStrength, FindOptions},
+    Collection,
+};
 use rust_xlsxwriter::{Color, Format, Workbook};
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +45,8 @@ pub struct RecordsQuery {
     pub tab: Option<String>,
     pub sort: Option<String>,
     pub order: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,49 +72,288 @@ pub struct ExportQuery {
     pub template: Option<bool>,
 }
 
-async fn load_village_records(state: &AppState, village_id: &str) -> Result<Vec<MemberRecordDto>, AppError> {
-    let col = state.db.records_collection(village_id);
-    let mut cursor = col.find(doc! {}).await?;
-    let mut docs = Vec::new();
-    while let Some(doc) = cursor.try_next().await? {
-        docs.push(MemberRecordDto::from(doc));
+fn services_count_expr() -> Document {
+    doc! {
+        "$size": {
+            "$filter": {
+                "input": { "$objectToArray": { "$ifNull": ["$services", {}] } },
+                "as": "s",
+                "cond": {
+                    "$or": [
+                        { "$eq": ["$$s.v.received", true] },
+                        {
+                            "$and": [
+                                { "$ne": ["$$s.v.detail", Bson::Null] },
+                                {
+                                    "$ne": [
+                                        { "$trim": { "input": { "$ifNull": ["$$s.v.detail", ""] } } },
+                                        ""
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }
     }
-    Ok(docs)
 }
 
-fn build_summary(all_records: &[MemberRecordDto]) -> RecordsSummary {
-    let mut total_milk = 0.0;
-    let mut total_in_milk = 0_u64;
-    let mut total_dry = 0_u64;
-    let mut total_services_availed = 0_usize;
-    let mut max_sl = 0_i64;
-    let mut sheets = HashSet::new();
-
-    for r in all_records {
-        total_milk += r.milk_quantity_liters;
-        total_in_milk += r.milch_animals_in_milk as u64;
-        total_dry += r.milch_animals_dry as u64;
-        total_services_availed += r.services_count;
-        if r.sl_no > max_sl {
-            max_sl = r.sl_no;
+fn escape_regex(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
         }
-        if !r.source_sheet.trim().is_empty() {
-            sheets.insert(r.source_sheet.clone());
-        }
+        out.push(ch);
     }
+    out
+}
 
-    let mut source_sheets: Vec<String> = sheets.into_iter().collect();
+async fn fetch_records_summary(col: &Collection<MemberRecordDoc>) -> Result<RecordsSummary, AppError> {
+    let pipeline = vec![
+        doc! {
+            "$project": {
+                "sl_no": 1,
+                "milk_quantity_liters": 1,
+                "milch_animals_in_milk": 1,
+                "milch_animals_dry": 1,
+                "source_sheet": 1,
+                "services_count": services_count_expr(),
+            }
+        },
+        doc! {
+            "$group": {
+                "_id": Bson::Null,
+                "total_records": { "$sum": 1_i64 },
+                "total_milk_liters": { "$sum": "$milk_quantity_liters" },
+                "total_in_milk": { "$sum": "$milch_animals_in_milk" },
+                "total_dry": { "$sum": "$milch_animals_dry" },
+                "total_services_availed": { "$sum": "$services_count" },
+                "max_sl": { "$max": "$sl_no" },
+                "source_sheets": { "$addToSet": "$source_sheet" },
+            }
+        },
+    ];
+
+    let mut cursor = col.aggregate(pipeline).await?;
+    let Some(doc) = cursor.try_next().await? else {
+        return Ok(RecordsSummary {
+            total_records: 0,
+            total_milk_liters: 0.0,
+            total_in_milk: 0,
+            total_dry: 0,
+            total_services_availed: 0,
+            next_sl_no: 1,
+            source_sheets: Vec::new(),
+        });
+    };
+
+    let get_u64 = |key: &str| -> u64 {
+        match doc.get(key) {
+            Some(Bson::Int64(v)) => (*v).max(0) as u64,
+            Some(Bson::Int32(v)) => (*v).max(0) as u64,
+            Some(Bson::Double(v)) => (*v).max(0.0) as u64,
+            _ => 0,
+        }
+    };
+
+    let total_records = get_u64("total_records") as usize;
+    let total_milk = doc.get_f64("total_milk_liters").unwrap_or(0.0);
+    let total_in_milk = get_u64("total_in_milk");
+    let total_dry = get_u64("total_dry");
+    let total_services_availed = get_u64("total_services_availed") as usize;
+    let max_sl = match doc.get("max_sl") {
+        Some(Bson::Int64(v)) => *v,
+        Some(Bson::Int32(v)) => *v as i64,
+        _ => 0,
+    };
+
+    let mut source_sheets: Vec<String> = doc
+        .get_array("source_sheets")
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     source_sheets.sort();
 
-    RecordsSummary {
-        total_records: all_records.len(),
+    Ok(RecordsSummary {
+        total_records,
         total_milk_liters: (total_milk * 100.0).round() / 100.0,
         total_in_milk,
         total_dry,
         total_services_availed,
         next_sl_no: max_sl + 1,
         source_sheets,
+    })
+}
+
+fn build_records_filter(query: &RecordsQuery) -> Document {
+    let mut and_clauses: Vec<Document> = Vec::new();
+
+    match query.tab.as_deref().unwrap_or("all") {
+        "high_yield" => and_clauses.push(doc! { "milk_quantity_liters": { "$gte": 80.0 } }),
+        "in_milk" => and_clauses.push(doc! { "milch_animals_in_milk": { "$gt": 0 } }),
+        "multi_service" => and_clauses.push(doc! {
+            "$expr": { "$gte": [services_count_expr(), 5] }
+        }),
+        _ => {}
     }
+
+    if let Some(svc) = query
+        .service
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "all")
+    {
+        if SERVICE_COLUMNS.iter().any(|c| c.key == svc) {
+            and_clauses.push(doc! { format!("services.{svc}.received"): true });
+        } else {
+            and_clauses.push(doc! { "_id": { "$exists": false } });
+        }
+    }
+
+    if let Some(cat) = query
+        .category
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "all")
+    {
+        let cat_or: Vec<Document> = SERVICE_COLUMNS
+            .iter()
+            .filter(|c| c.category == cat)
+            .map(|c| doc! { format!("services.{}.received", c.key): true })
+            .collect();
+        if cat_or.is_empty() {
+            and_clauses.push(doc! { "_id": { "$exists": false } });
+        } else {
+            and_clauses.push(doc! { "$or": cat_or });
+        }
+    }
+
+    if let Some(sheet) = query
+        .source_sheet
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "all")
+    {
+        and_clauses.push(doc! { "source_sheet": sheet });
+    }
+
+    if let Some(q) = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let escaped = escape_regex(q);
+        let mut or_clauses = vec![
+            doc! { "member_name": { "$regex": &escaped, "$options": "i" } },
+            doc! { "member_number": { "$regex": &escaped, "$options": "i" } },
+            doc! { "source_sheet": { "$regex": &escaped, "$options": "i" } },
+            doc! { "remarks": { "$regex": &escaped, "$options": "i" } },
+        ];
+        if q.bytes().all(|b| b.is_ascii_digit()) {
+            or_clauses.push(doc! {
+                "$expr": {
+                    "$regexMatch": {
+                        "input": { "$toString": "$sl_no" },
+                        "regex": &escaped,
+                    }
+                }
+            });
+        }
+        for col in SERVICE_COLUMNS {
+            or_clauses.push(doc! {
+                format!("services.{}.detail", col.key): { "$regex": &escaped, "$options": "i" }
+            });
+        }
+        and_clauses.push(doc! { "$or": or_clauses });
+    }
+
+    if and_clauses.is_empty() {
+        doc! {}
+    } else if and_clauses.len() == 1 {
+        and_clauses.into_iter().next().unwrap_or_default()
+    } else {
+        doc! { "$and": and_clauses }
+    }
+}
+
+async fn fetch_filtered_records(
+    col: &Collection<MemberRecordDoc>,
+    query: &RecordsQuery,
+) -> Result<Vec<MemberRecordDto>, AppError> {
+    let filter = build_records_filter(query);
+    let sort_key = query.sort.as_deref().unwrap_or("sl_no");
+    let sort_dir: i32 = if query.order.as_deref().unwrap_or("asc") == "desc" {
+        -1
+    } else {
+        1
+    };
+    let limit = query.limit.map(|l| l.clamp(1, 5000));
+    let offset = query.offset;
+
+    if sort_key == "services" {
+        let mut pipeline = Vec::new();
+        if !filter.is_empty() {
+            pipeline.push(doc! { "$match": filter });
+        }
+        pipeline.push(doc! { "$addFields": { "_services_count": services_count_expr() } });
+        pipeline.push(doc! { "$sort": { "_services_count": sort_dir, "sl_no": 1 } });
+        if let Some(off) = offset {
+            pipeline.push(doc! { "$skip": off as i64 });
+        }
+        if let Some(lim) = limit {
+            pipeline.push(doc! { "$limit": lim });
+        }
+        pipeline.push(doc! { "$project": { "_services_count": 0 } });
+
+        let mut cursor = col.aggregate(pipeline).await?;
+        let mut records = Vec::new();
+        while let Some(raw_doc) = cursor.try_next().await? {
+            let doc: MemberRecordDoc = from_document(raw_doc)
+                .map_err(|e| AppError::Internal(format!("Record decode failed: {e}")))?;
+            records.push(MemberRecordDto::from(doc));
+        }
+        return Ok(records);
+    }
+
+    let sort_doc = match sort_key {
+        "name" => doc! { "member_name": sort_dir, "sl_no": 1 },
+        "member_number" => doc! { "member_number": sort_dir, "sl_no": 1 },
+        "milk" => doc! { "milk_quantity_liters": sort_dir, "sl_no": 1 },
+        "in_milk" => doc! { "milch_animals_in_milk": sort_dir, "sl_no": 1 },
+        "dry" => doc! { "milch_animals_dry": sort_dir, "sl_no": 1 },
+        "updated" => doc! { "updated_at": sort_dir, "sl_no": 1 },
+        _ => doc! { "sl_no": sort_dir },
+    };
+
+    let mut find = col.find(filter).sort(sort_doc);
+    if matches!(sort_key, "name" | "member_number") {
+        let collation = Collation::builder()
+            .locale("en")
+            .strength(CollationStrength::Secondary)
+            .build();
+        find = find.collation(collation);
+    }
+    if let Some(off) = offset {
+        find = find.skip(off);
+    }
+    if let Some(lim) = limit {
+        find = find.limit(lim);
+    }
+
+    let mut cursor = find.await?;
+    let mut records = Vec::new();
+    while let Some(doc) = cursor.try_next().await? {
+        records.push(MemberRecordDto::from(doc));
+    }
+    Ok(records)
 }
 
 pub async fn list_records(
@@ -116,119 +361,13 @@ pub async fn list_records(
     State(state): State<Arc<AppState>>,
     Query(query): Query<RecordsQuery>,
 ) -> Result<Json<RecordsListResponse>, AppError> {
-    let all_records = load_village_records(&state, &auth.village_id).await?;
-    let summary = build_summary(&all_records);
+    let col = state.db.records_collection(&auth.village_id);
+    let (summary, records) = tokio::try_join!(
+        fetch_records_summary(&col),
+        fetch_filtered_records(&col, &query),
+    )?;
 
-    let search_q = query
-        .search
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
-
-    let service_filter = query
-        .service
-        .as_deref()
-        .filter(|s| !s.is_empty() && *s != "all");
-
-    let category_filter = query
-        .category
-        .as_deref()
-        .filter(|s| !s.is_empty() && *s != "all");
-
-    let sheet_filter = query
-        .source_sheet
-        .as_deref()
-        .filter(|s| !s.is_empty() && *s != "all");
-
-    let tab_filter = query.tab.as_deref().unwrap_or("all");
-
-    let mut filtered: Vec<MemberRecordDto> = all_records
-        .into_iter()
-        .filter(|r| match tab_filter {
-            "high_yield" => r.milk_quantity_liters >= 80.0,
-            "in_milk" => r.milch_animals_in_milk > 0,
-            "multi_service" => r.services_count >= 5,
-            _ => true,
-        })
-        .filter(|r| {
-            if let Some(svc) = service_filter {
-                r.services.get(svc).is_some_and(|e| e.received)
-            } else {
-                true
-            }
-        })
-        .filter(|r| {
-            if let Some(cat) = category_filter {
-                SERVICE_COLUMNS
-                    .iter()
-                    .filter(|c| c.category == cat)
-                    .any(|c| r.services.get(c.key).is_some_and(|e| e.received))
-            } else {
-                true
-            }
-        })
-        .filter(|r| {
-            if let Some(sheet) = sheet_filter {
-                r.source_sheet == sheet
-            } else {
-                true
-            }
-        })
-        .filter(|r| {
-            if let Some(ref q) = search_q {
-                r.member_name.to_lowercase().contains(q)
-                    || r.member_number.to_lowercase().contains(q)
-                    || r.sl_no.to_string().contains(q)
-                    || r.source_sheet.to_lowercase().contains(q)
-                    || r.remarks
-                        .as_deref()
-                        .is_some_and(|rem| rem.to_lowercase().contains(q))
-                    || r.services.values().any(|s| {
-                        s.detail
-                            .as_deref()
-                            .is_some_and(|d| d.to_lowercase().contains(q))
-                    })
-            } else {
-                true
-            }
-        })
-        .collect();
-
-    let sort_key = query.sort.as_deref().unwrap_or("sl_no");
-    let desc = query.order.as_deref().unwrap_or("asc") == "desc";
-
-    filtered.sort_by(|a, b| {
-        let ord = match sort_key {
-            "name" => a
-                .member_name
-                .to_lowercase()
-                .cmp(&b.member_name.to_lowercase()),
-            "member_number" => a
-                .member_number
-                .to_lowercase()
-                .cmp(&b.member_number.to_lowercase()),
-            "milk" => a
-                .milk_quantity_liters
-                .partial_cmp(&b.milk_quantity_liters)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            "in_milk" => a.milch_animals_in_milk.cmp(&b.milch_animals_in_milk),
-            "dry" => a.milch_animals_dry.cmp(&b.milch_animals_dry),
-            "services" => a.services_count.cmp(&b.services_count),
-            "updated" => a.updated_at.cmp(&b.updated_at),
-            _ => a.sl_no.cmp(&b.sl_no),
-        };
-        if desc {
-            ord.reverse()
-        } else {
-            ord
-        }
-    });
-
-    Ok(Json(RecordsListResponse {
-        records: filtered,
-        summary,
-    }))
+    Ok(Json(RecordsListResponse { records, summary }))
 }
 
 pub async fn get_record(
@@ -660,70 +799,104 @@ pub async fn import_preview(
         return Err(AppError::BadRequest("Please attach an .xlsx, .xls, or .csv file".to_string()));
     }
 
-    let existing_records = load_village_records(&state, &auth.village_id).await?;
-    let existing_member_numbers: HashSet<String> = existing_records
-        .iter()
-        .map(|r| r.member_number.clone())
-        .collect();
-    let mut next_sl = existing_records.iter().map(|r| r.sl_no).max().unwrap_or(0) + 1;
-
-    let mut sheets_detected = Vec::new();
-    let mut matched_columns = Vec::new();
-    let mut all_rows = Vec::new();
-    let mut skipped_rows = 0_usize;
-
-    let lower_name = filename.to_lowercase();
-    if lower_name.ends_with(".csv") {
-        let sheet_name = filename.clone();
-        sheets_detected.push(sheet_name.clone());
-        let mut rdr = csv::ReaderBuilder::new()
-            .has_headers(false)
-            .flexible(true)
-            .from_reader(Cursor::new(&file_bytes));
-
-        let mut matrix = Vec::new();
-        for record in rdr.records() {
-            let rec = record
-                .map_err(|e| AppError::BadRequest(format!("CSV parse error: {e}")))?;
-            matrix.push(rec.iter().map(|s| s.trim().to_string()).collect());
+    let col = state.db.records_collection(&auth.village_id);
+    let mut existing_member_numbers = HashSet::new();
+    let mut max_sl = 0_i64;
+    let mut proj_cursor = col
+        .clone_with_type::<Document>()
+        .find(doc! {})
+        .projection(doc! { "member_number": 1, "sl_no": 1, "_id": 0 })
+        .await?;
+    while let Some(doc) = proj_cursor.try_next().await? {
+        if let Ok(num) = doc.get_str("member_number") {
+            existing_member_numbers.insert(num.to_string());
         }
-
-        all_rows.extend(parse_sheet_rows(
-            &sheet_name,
-            &matrix,
-            &existing_member_numbers,
-            &mut matched_columns,
-            &mut next_sl,
-            &mut skipped_rows,
-        ));
-    } else {
-        let mut workbook = open_workbook_auto_from_rs(Cursor::new(file_bytes))
-            .map_err(|e| AppError::BadRequest(format!("Could not read spreadsheet: {e}")))?;
-
-        let sheet_names = workbook.sheet_names().to_owned();
-        for sheet_name in sheet_names {
-            if let Ok(range) = workbook.worksheet_range(&sheet_name) {
-                sheets_detected.push(sheet_name.clone());
-                let matrix: Vec<Vec<String>> = range
-                    .rows()
-                    .map(|row| row.iter().map(cell_to_string).collect())
-                    .collect();
-
-                let label = format!("{filename} · {sheet_name}");
-                all_rows.extend(parse_sheet_rows(
-                    &label,
-                    &matrix,
-                    &existing_member_numbers,
-                    &mut matched_columns,
-                    &mut next_sl,
-                    &mut skipped_rows,
-                ));
-            }
+        let sl = match doc.get("sl_no") {
+            Some(Bson::Int64(v)) => *v,
+            Some(Bson::Int32(v)) => *v as i64,
+            _ => 0,
+        };
+        if sl > max_sl {
+            max_sl = sl;
         }
     }
+    let next_sl = max_sl + 1;
 
-    let new_count = all_rows.iter().filter(|r| r.status == "new").count();
-    let existing_count = all_rows.len() - new_count;
+    let filename_for_task = filename.clone();
+    let parsed_result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+        let mut next_sl = next_sl;
+        let mut sheets_detected = Vec::new();
+        let mut matched_columns = Vec::new();
+        let mut all_rows = Vec::new();
+        let mut skipped_rows = 0_usize;
+
+        let lower_name = filename_for_task.to_lowercase();
+        if lower_name.ends_with(".csv") {
+            let sheet_name = filename_for_task.clone();
+            sheets_detected.push(sheet_name.clone());
+            let mut rdr = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .flexible(true)
+                .from_reader(Cursor::new(&file_bytes));
+
+            let mut matrix = Vec::new();
+            for record in rdr.records() {
+                let rec = record
+                    .map_err(|e| AppError::BadRequest(format!("CSV parse error: {e}")))?;
+                matrix.push(rec.iter().map(|s| s.trim().to_string()).collect());
+            }
+
+            all_rows.extend(parse_sheet_rows(
+                &sheet_name,
+                &matrix,
+                &existing_member_numbers,
+                &mut matched_columns,
+                &mut next_sl,
+                &mut skipped_rows,
+            ));
+        } else {
+            let mut workbook = open_workbook_auto_from_rs(Cursor::new(file_bytes))
+                .map_err(|e| AppError::BadRequest(format!("Could not read spreadsheet: {e}")))?;
+
+            let sheet_names = workbook.sheet_names().to_owned();
+            for sheet_name in sheet_names {
+                if let Ok(range) = workbook.worksheet_range(&sheet_name) {
+                    sheets_detected.push(sheet_name.clone());
+                    let matrix: Vec<Vec<String>> = range
+                        .rows()
+                        .map(|row| row.iter().map(cell_to_string).collect())
+                        .collect();
+
+                    let label = format!("{filename_for_task} · {sheet_name}");
+                    all_rows.extend(parse_sheet_rows(
+                        &label,
+                        &matrix,
+                        &existing_member_numbers,
+                        &mut matched_columns,
+                        &mut next_sl,
+                        &mut skipped_rows,
+                    ));
+                }
+            }
+        }
+
+        let new_count = all_rows.iter().filter(|r| r.status == "new").count();
+        let existing_count = all_rows.len() - new_count;
+
+        Ok((
+            sheets_detected,
+            matched_columns,
+            all_rows,
+            new_count,
+            existing_count,
+            skipped_rows,
+        ))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Import parsing task failed: {e}")))??;
+
+    let (sheets_detected, matched_columns, all_rows, new_count, existing_count, skipped_rows) =
+        parsed_result;
 
     Ok(Json(ImportPreviewResponse {
         filename,
@@ -745,9 +918,9 @@ pub async fn import_commit(
     let upsert_existing = payload.mode == "upsert";
     let now = Utc::now();
 
-    let mut inserted = 0_usize;
-    let mut updated = 0_usize;
     let mut skipped = 0_usize;
+    let mut valid_rows = Vec::with_capacity(payload.rows.len());
+    let mut member_numbers_set = HashSet::new();
 
     for row in payload.rows {
         let member_number = row.member_number.trim().to_string();
@@ -756,19 +929,66 @@ pub async fn import_commit(
             skipped += 1;
             continue;
         }
+        member_numbers_set.insert(member_number.clone());
+        valid_rows.push((member_number, member_name, row));
+    }
 
-        let existing = col
-            .find_one(doc! { "member_number": &member_number })
+    let mut existing_by_number: HashMap<String, MemberRecordDoc> = HashMap::new();
+    if !member_numbers_set.is_empty() {
+        let numbers: Vec<String> = member_numbers_set.into_iter().collect();
+        let mut cursor = col
+            .find(doc! { "member_number": { "$in": numbers } })
             .await?;
+        while let Some(doc) = cursor.try_next().await? {
+            existing_by_number.insert(doc.member_number.clone(), doc);
+        }
+    }
 
-        if let Some(prev) = existing {
+    let mut to_insert: Vec<MemberRecordDoc> = Vec::new();
+    let mut pending_insert_idx: HashMap<String, usize> = HashMap::new();
+    let mut to_replace: Vec<(ObjectId, MemberRecordDoc)> = Vec::new();
+    let mut pending_replace_idx: HashMap<String, usize> = HashMap::new();
+
+    let mut updated = 0_usize;
+
+    for (member_number, member_name, row) in valid_rows {
+        if let Some(prev) = existing_by_number.get(&member_number) {
             if !upsert_existing {
                 skipped += 1;
                 continue;
             }
             let updated_doc = MemberRecordDoc {
                 id: prev.id,
-                village_id: prev.village_id,
+                village_id: prev.village_id.clone(),
+                sl_no: row.sl_no,
+                member_number: member_number.clone(),
+                member_name,
+                milk_quantity_liters: (row.milk_quantity_liters * 100.0).round() / 100.0,
+                milch_animals_in_milk: row.milch_animals_in_milk,
+                milch_animals_dry: row.milch_animals_dry,
+                services: normalize_services(Some(row.services)),
+                source_sheet: row.sheet_name,
+                remarks: prev.remarks.clone(),
+                created_by: prev.created_by.clone(),
+                created_at: prev.created_at,
+                updated_at: now,
+            };
+            if let Some(&idx) = pending_replace_idx.get(&member_number) {
+                to_replace[idx].1 = updated_doc;
+            } else {
+                pending_replace_idx.insert(member_number, to_replace.len());
+                to_replace.push((prev.id, updated_doc));
+            }
+            updated += 1;
+        } else if let Some(&idx) = pending_insert_idx.get(&member_number) {
+            if !upsert_existing {
+                skipped += 1;
+                continue;
+            }
+            let prev = &to_insert[idx];
+            to_insert[idx] = MemberRecordDoc {
+                id: prev.id,
+                village_id: prev.village_id.clone(),
                 sl_no: row.sl_no,
                 member_number,
                 member_name,
@@ -777,19 +997,18 @@ pub async fn import_commit(
                 milch_animals_dry: row.milch_animals_dry,
                 services: normalize_services(Some(row.services)),
                 source_sheet: row.sheet_name,
-                remarks: prev.remarks,
-                created_by: prev.created_by,
+                remarks: None,
+                created_by: prev.created_by.clone(),
                 created_at: prev.created_at,
                 updated_at: now,
             };
-            col.replace_one(doc! { "_id": prev.id }, &updated_doc).await?;
             updated += 1;
         } else {
             let new_doc = MemberRecordDoc {
                 id: ObjectId::new(),
                 village_id: auth.village_id.clone(),
                 sl_no: row.sl_no,
-                member_number,
+                member_number: member_number.clone(),
                 member_name,
                 milk_quantity_liters: (row.milk_quantity_liters * 100.0).round() / 100.0,
                 milch_animals_in_milk: row.milch_animals_in_milk,
@@ -801,9 +1020,29 @@ pub async fn import_commit(
                 created_at: now,
                 updated_at: now,
             };
-            col.insert_one(new_doc).await?;
-            inserted += 1;
+            pending_insert_idx.insert(member_number, to_insert.len());
+            to_insert.push(new_doc);
         }
+    }
+
+    let inserted = to_insert.len();
+    if !to_insert.is_empty() {
+        col.insert_many(to_insert).await?;
+    }
+
+    if !to_replace.is_empty() {
+        stream::iter(to_replace)
+            .map(|(oid, doc)| {
+                let col = col.clone();
+                async move {
+                    col.replace_one(doc! { "_id": oid }, doc)
+                        .await
+                        .map_err(AppError::from)
+                }
+            })
+            .buffer_unordered(32)
+            .try_collect::<Vec<_>>()
+            .await?;
     }
 
     Ok(Json(ImportCommitResponse {
@@ -813,19 +1052,36 @@ pub async fn import_commit(
     }))
 }
 
-fn filter_for_export(mut records: Vec<MemberRecordDto>, query: &ExportQuery) -> Vec<MemberRecordDto> {
-    if let Some(ref ids_raw) = query.ids {
-        let wanted: HashSet<&str> = ids_raw
+async fn load_records_for_export(
+    col: &Collection<MemberRecordDoc>,
+    query: &ExportQuery,
+) -> Result<Vec<MemberRecordDto>, AppError> {
+    let filter = if let Some(ref ids_raw) = query.ids {
+        let oids: Vec<ObjectId> = ids_raw
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .filter_map(|s| ObjectId::parse_str(s).ok())
             .collect();
-        if !wanted.is_empty() {
-            records.retain(|r| wanted.contains(r.id.as_str()));
+        if oids.is_empty() {
+            if ids_raw.split(',').any(|s| !s.trim().is_empty()) {
+                return Ok(Vec::new());
+            }
+            doc! {}
+        } else {
+            doc! { "_id": { "$in": oids } }
         }
+    } else {
+        doc! {}
+    };
+
+    let options = FindOptions::builder().sort(doc! { "sl_no": 1 }).build();
+    let mut cursor = col.find(filter).with_options(options).await?;
+    let mut records = Vec::new();
+    while let Some(doc) = cursor.try_next().await? {
+        records.push(MemberRecordDto::from(doc));
     }
-    records.sort_by_key(|r| r.sl_no);
-    records
+    Ok(records)
 }
 
 pub async fn export_csv(
@@ -833,51 +1089,57 @@ pub async fn export_csv(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ExportQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    let records = filter_for_export(load_village_records(&state, &auth.village_id).await?, &query);
+    let col = state.db.records_collection(&auth.village_id);
+    let records = load_records_for_export(&col, &query).await?;
 
-    let mut wtr = csv::Writer::from_writer(Vec::new());
-    let mut headers: Vec<String> = Vec::with_capacity(32);
-    for col in CORE_COLUMNS {
-        headers.push(format!("{}. {} ({})", col.column_no, col.label, col.tamil_label));
-    }
-    for col in SERVICE_COLUMNS {
-        headers.push(format!("{}. {}", col.column_no, col.label));
-    }
-    headers.push("Source Sheet".to_string());
-    headers.push("Remarks".to_string());
-
-    wtr.write_record(&headers)
-        .map_err(|e| AppError::Internal(format!("CSV header write failed: {e}")))?;
-
-    for r in &records {
-        let mut row: Vec<String> = Vec::with_capacity(32);
-        row.push(r.sl_no.to_string());
-        row.push(r.member_number.clone());
-        row.push(r.member_name.clone());
-        row.push(format!("{:.2}", r.milk_quantity_liters));
-        row.push(r.milch_animals_in_milk.to_string());
-        row.push(r.milch_animals_dry.to_string());
-        for col in SERVICE_COLUMNS {
-            let cell = match r.services.get(col.key) {
-                Some(entry) if entry.received => {
-                    entry.detail.clone().unwrap_or_else(|| "Yes".to_string())
-                }
-                _ => String::new(),
-            };
-            row.push(cell);
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+        let mut wtr = csv::Writer::from_writer(Vec::new());
+        let mut headers: Vec<String> = Vec::with_capacity(32);
+        for col in CORE_COLUMNS {
+            headers.push(format!("{}. {} ({})", col.column_no, col.label, col.tamil_label));
         }
-        row.push(r.source_sheet.clone());
-        row.push(r.remarks.clone().unwrap_or_default());
+        for col in SERVICE_COLUMNS {
+            headers.push(format!("{}. {}", col.column_no, col.label));
+        }
+        headers.push("Source Sheet".to_string());
+        headers.push("Remarks".to_string());
 
-        wtr.write_record(&row)
-            .map_err(|e| AppError::Internal(format!("CSV row write failed: {e}")))?;
-    }
+        wtr.write_record(&headers)
+            .map_err(|e| AppError::Internal(format!("CSV header write failed: {e}")))?;
 
-    let mut bytes = vec![0xEF, 0xBB, 0xBF]; // UTF-8 BOM for clean Tamil rendering in Excel
-    let inner = wtr
-        .into_inner()
-        .map_err(|e| AppError::Internal(format!("CSV flush failed: {e}")))?;
-    bytes.extend(inner);
+        for r in &records {
+            let mut row: Vec<String> = Vec::with_capacity(32);
+            row.push(r.sl_no.to_string());
+            row.push(r.member_number.clone());
+            row.push(r.member_name.clone());
+            row.push(format!("{:.2}", r.milk_quantity_liters));
+            row.push(r.milch_animals_in_milk.to_string());
+            row.push(r.milch_animals_dry.to_string());
+            for col in SERVICE_COLUMNS {
+                let cell = match r.services.get(col.key) {
+                    Some(entry) if entry.received => {
+                        entry.detail.clone().unwrap_or_else(|| "Yes".to_string())
+                    }
+                    _ => String::new(),
+                };
+                row.push(cell);
+            }
+            row.push(r.source_sheet.clone());
+            row.push(r.remarks.clone().unwrap_or_default());
+
+            wtr.write_record(&row)
+                .map_err(|e| AppError::Internal(format!("CSV row write failed: {e}")))?;
+        }
+
+        let mut bytes = vec![0xEF, 0xBB, 0xBF]; // UTF-8 BOM for clean Tamil rendering in Excel
+        let inner = wtr
+            .into_inner()
+            .map_err(|e| AppError::Internal(format!("CSV flush failed: {e}")))?;
+        bytes.extend(inner);
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("CSV export task failed: {e}")))??;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8"));
@@ -898,110 +1160,117 @@ pub async fn export_xlsx(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ExportQuery>,
 ) -> Result<impl IntoResponse, AppError> {
+    let col = state.db.records_collection(&auth.village_id);
     let records = if query.template.unwrap_or(false) {
         Vec::new()
     } else {
-        filter_for_export(load_village_records(&state, &auth.village_id).await?, &query)
+        load_records_for_export(&col, &query).await?
     };
 
-    let mut workbook = Workbook::new();
-    let title_fmt = Format::new()
-        .set_bold()
-        .set_font_size(13)
-        .set_font_color(Color::White)
-        .set_background_color(Color::RGB(0x278ECD));
+    let village_name = auth.village_name.clone();
+    let society_code = auth.society_code.clone();
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+        let mut workbook = Workbook::new();
+        let title_fmt = Format::new()
+            .set_bold()
+            .set_font_size(13)
+            .set_font_color(Color::White)
+            .set_background_color(Color::RGB(0x278ECD));
 
-    let header_fmt = Format::new()
-        .set_bold()
-        .set_font_size(10)
-        .set_background_color(Color::RGB(0xE8F4FC))
-        .set_border(rust_xlsxwriter::FormatBorder::Thin);
+        let header_fmt = Format::new()
+            .set_bold()
+            .set_font_size(10)
+            .set_background_color(Color::RGB(0xE8F4FC))
+            .set_border(rust_xlsxwriter::FormatBorder::Thin);
 
-    let num_fmt = Format::new().set_num_format("#,##0.00");
+        let num_fmt = Format::new().set_num_format("#,##0.00");
 
-    let ws = workbook.add_worksheet();
-    ws.set_name(&auth.village_name)
-        .map_err(|e| AppError::Internal(format!("Excel worksheet naming failed: {e}")))?;
+        let ws = workbook.add_worksheet();
+        ws.set_name(&village_name)
+            .map_err(|e| AppError::Internal(format!("Excel worksheet naming failed: {e}")))?;
 
-    ws.merge_range(
-        0,
-        0,
-        0,
-        31,
-        &format!(
-            "Aavin Madurai – Membadu Database | {} ({}) | 30-Parameter Society Register",
-            auth.village_name, auth.society_code
-        ),
-        &title_fmt,
-    )
-    .map_err(|e| AppError::Internal(format!("Excel title failed: {e}")))?;
-
-    let mut col_idx = 0_u16;
-    for col in CORE_COLUMNS {
-        ws.write_string_with_format(
-            1,
-            col_idx,
-            format!("{}. {}\n{}", col.column_no, col.label, col.tamil_label),
-            &header_fmt,
+        ws.merge_range(
+            0,
+            0,
+            0,
+            31,
+            &format!(
+                "Aavin Madurai – Membadu Database | {} ({}) | 30-Parameter Society Register",
+                village_name, society_code
+            ),
+            &title_fmt,
         )
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-        col_idx += 1;
-    }
-    for col in SERVICE_COLUMNS {
-        ws.write_string_with_format(
-            1,
-            col_idx,
-            format!("{}. {}", col.column_no, col.label),
-            &header_fmt,
-        )
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-        col_idx += 1;
-    }
-    ws.write_string_with_format(1, col_idx, "Source Sheet", &header_fmt)
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    ws.write_string_with_format(1, col_idx + 1, "Remarks", &header_fmt)
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .map_err(|e| AppError::Internal(format!("Excel title failed: {e}")))?;
 
-    for (r_idx, r) in records.iter().enumerate() {
-        let row = (r_idx + 2) as u32;
-        ws.write_number(row, 0, r.sl_no as f64)
+        let mut col_idx = 0_u16;
+        for col in CORE_COLUMNS {
+            ws.write_string_with_format(
+                1,
+                col_idx,
+                format!("{}. {}\n{}", col.column_no, col.label, col.tamil_label),
+                &header_fmt,
+            )
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        ws.write_string(row, 1, &r.member_number)
+            col_idx += 1;
+        }
+        for col in SERVICE_COLUMNS {
+            ws.write_string_with_format(
+                1,
+                col_idx,
+                format!("{}. {}", col.column_no, col.label),
+                &header_fmt,
+            )
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        ws.write_string(row, 2, &r.member_name)
+            col_idx += 1;
+        }
+        ws.write_string_with_format(1, col_idx, "Source Sheet", &header_fmt)
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        ws.write_number_with_format(row, 3, r.milk_quantity_liters, &num_fmt)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        ws.write_number(row, 4, r.milch_animals_in_milk as f64)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        ws.write_number(row, 5, r.milch_animals_dry as f64)
+        ws.write_string_with_format(1, col_idx + 1, "Remarks", &header_fmt)
             .map_err(|e| AppError::Internal(e.to_string()))?;
 
-        for (s_idx, col) in SERVICE_COLUMNS.iter().enumerate() {
-            let c = (6 + s_idx) as u16;
-            if let Some(entry) = r.services.get(col.key) {
-                if entry.received {
-                    let val = entry.detail.as_deref().unwrap_or("Yes");
-                    ws.write_string(row, c, val)
-                        .map_err(|e| AppError::Internal(e.to_string()))?;
+        for (r_idx, r) in records.iter().enumerate() {
+            let row = (r_idx + 2) as u32;
+            ws.write_number(row, 0, r.sl_no as f64)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            ws.write_string(row, 1, &r.member_number)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            ws.write_string(row, 2, &r.member_name)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            ws.write_number_with_format(row, 3, r.milk_quantity_liters, &num_fmt)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            ws.write_number(row, 4, r.milch_animals_in_milk as f64)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            ws.write_number(row, 5, r.milch_animals_dry as f64)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+
+            for (s_idx, col) in SERVICE_COLUMNS.iter().enumerate() {
+                let c = (6 + s_idx) as u16;
+                if let Some(entry) = r.services.get(col.key) {
+                    if entry.received {
+                        let val = entry.detail.as_deref().unwrap_or("Yes");
+                        ws.write_string(row, c, val)
+                            .map_err(|e| AppError::Internal(e.to_string()))?;
+                    }
                 }
+            }
+
+            ws.write_string(row, 30, &r.source_sheet)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            if let Some(ref rem) = r.remarks {
+                ws.write_string(row, 31, rem)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
             }
         }
 
-        ws.write_string(row, 30, &r.source_sheet)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        if let Some(ref rem) = r.remarks {
-            ws.write_string(row, 31, rem)
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-        }
-    }
+        let _ = ws.set_freeze_panes(2, 3);
+        ws.autofit();
 
-    let _ = ws.set_freeze_panes(2, 3);
-    ws.autofit();
-
-    let bytes = workbook
-        .save_to_buffer()
-        .map_err(|e| AppError::Internal(format!("Excel generation failed: {e}")))?;
+        workbook
+            .save_to_buffer()
+            .map_err(|e| AppError::Internal(format!("Excel generation failed: {e}")))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Excel export task failed: {e}")))??;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
@@ -1040,5 +1309,52 @@ mod tests {
         let val_entry = parse_service_cell("₹75,000");
         assert!(val_entry.received);
         assert_eq!(val_entry.detail.as_deref(), Some("₹75,000"));
+    }
+
+    #[test]
+    fn escape_regex_escapes_metacharacters() {
+        assert_eq!(escape_regex("ram(1).xlsx+"), r"ram\(1\)\.xlsx\+");
+        assert_eq!(escape_regex("plain_text"), "plain_text");
+    }
+
+    #[test]
+    fn build_records_filter_translates_tabs_and_unknown_service() {
+        let empty_q = RecordsQuery {
+            search: None,
+            service: None,
+            category: None,
+            source_sheet: None,
+            tab: None,
+            sort: None,
+            order: None,
+            limit: None,
+            offset: None,
+        };
+        assert!(build_records_filter(&empty_q).is_empty());
+
+        let high_yield_q = RecordsQuery {
+            tab: Some("high_yield".to_string()),
+            source_sheet: Some("Sheet1".to_string()),
+            ..empty_q
+        };
+        let filter = build_records_filter(&high_yield_q);
+        assert!(filter.contains_key("$and"));
+
+        let unknown_svc_q = RecordsQuery {
+            search: None,
+            service: Some("not_a_real_key".to_string()),
+            category: None,
+            source_sheet: None,
+            tab: None,
+            sort: None,
+            order: None,
+            limit: None,
+            offset: None,
+        };
+        let unknown_filter = build_records_filter(&unknown_svc_q);
+        assert_eq!(
+            unknown_filter,
+            doc! { "_id": { "$exists": false } }
+        );
     }
 }
