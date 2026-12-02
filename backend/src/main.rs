@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{config::AppConfig, db::Db};
@@ -109,6 +109,7 @@ async fn main() {
                 .delete(routes::records::delete_record),
         )
         .route("/api/analytics", get(routes::analytics::get_analytics))
+        .layer(CompressionLayer::new())
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state);

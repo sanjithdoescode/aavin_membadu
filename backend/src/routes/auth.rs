@@ -6,7 +6,7 @@ use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auth::{create_token, hash_password, verify_password, AuthUser},
+    auth::{create_token, hash_password_async, verify_password_async, AuthUser},
     error::AppError,
     models::VillageUserPublic,
     schema::{CORE_COLUMNS, SERVICE_COLUMNS, VILLAGES},
@@ -79,7 +79,7 @@ pub async fn login(
         .await?
         .ok_or_else(|| AppError::Unauthorized("Invalid village login ID or password".to_string()))?;
 
-    let valid = verify_password(&payload.password, &user.password_hash)?;
+    let valid = verify_password_async(payload.password, user.password_hash.clone()).await?;
     if !valid {
         return Err(AppError::Unauthorized(
             "Invalid village login ID or password".to_string(),
@@ -135,13 +135,13 @@ pub async fn change_password(
         .await?
         .ok_or_else(|| AppError::NotFound("Village account not found".to_string()))?;
 
-    if !verify_password(&payload.current_password, &user.password_hash)? {
+    if !verify_password_async(payload.current_password, user.password_hash.clone()).await? {
         return Err(AppError::Unauthorized(
             "Current password is incorrect".to_string(),
         ));
     }
 
-    let new_hash = hash_password(&payload.new_password)?;
+    let new_hash = hash_password_async(payload.new_password).await?;
     users
         .update_one(
             doc! { "_id": user.id },
