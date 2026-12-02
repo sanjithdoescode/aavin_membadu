@@ -100,9 +100,9 @@ export function RollingCount({ value }: { value: number }) {
 
 export function StatTile({ value, label }: { value: string; label: string }) {
   return (
-    <div className="flex flex-row-reverse items-center justify-end gap-2 bg-(--obsidian-dashboard-shell-background) p-3">
+    <div className="flex flex-row-reverse items-center justify-end gap-2 bg-(--obsidian-dashboard-shell-sidebar) p-3">
       <dt className="text-(--obsidian-dashboard-shell-text-subtle)">{label}</dt>
-      <dd className="font-medium tabular-nums">{value}</dd>
+      <dd className="font-semibold tabular-nums text-(--obsidian-dashboard-shell-accent-text)">{value}</dd>
     </div>
   );
 }
