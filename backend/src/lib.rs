@@ -19,7 +19,7 @@ use axum::{
     Router,
 };
 use mongodb::bson::doc;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 
 use crate::{
     auth::LoginRateLimiter,
@@ -186,6 +186,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .delete(routes::records::delete_record),
         )
         .route("/api/analytics", get(routes::analytics::get_analytics))
+        .layer(CompressionLayer::new())
         .layer(middleware::from_fn(security_headers))
         .layer(cors)
         .layer(TraceLayer::new_for_http())

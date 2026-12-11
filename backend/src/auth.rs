@@ -256,6 +256,18 @@ pub fn verify_password(password: &str, hash: &str) -> Result<bool, AppError> {
         .is_ok())
 }
 
+pub async fn hash_password_async(password: String) -> Result<String, AppError> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| AppError::Internal(format!("Password hashing task failed: {e}")))?
+}
+
+pub async fn verify_password_async(password: String, hash: String) -> Result<bool, AppError> {
+    tokio::task::spawn_blocking(move || verify_password(&password, &hash))
+        .await
+        .map_err(|e| AppError::Internal(format!("Password verification task failed: {e}")))?
+}
+
 pub fn create_token(user: &VillageUserDoc, secret: &str) -> Result<String, AppError> {
     let now = Utc::now();
     let exp = now + Duration::days(7);

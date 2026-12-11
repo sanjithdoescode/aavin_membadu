@@ -12,7 +12,7 @@ use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auth::{create_token, extract_client_ip, hash_password, verify_password, AuthUser},
+    auth::{create_token, extract_client_ip, hash_password_async, verify_password_async, AuthUser},
     error::AppError,
     models::{
         BmcDoc, CustomSchemeDto, DistrictDoc, MilkSocietyDoc, UnionDoc, VillageDoc,
@@ -234,7 +234,7 @@ pub async fn login(
         return Err(AppError::Unauthorized("Account is deactivated".to_string()));
     }
 
-    let valid = verify_password(&payload.password, &user.password_hash)?;
+    let valid = verify_password_async(payload.password, user.password_hash.clone()).await?;
     if !valid {
         state.rate_limiter.record_failure(&ip_key);
         state.rate_limiter.record_failure(&user_key);
@@ -302,16 +302,15 @@ pub async fn change_password(
         .await?
         .ok_or_else(|| AppError::NotFound("Account not found".to_string()))?;
 
-    if !verify_password(&payload.current_password, &user.password_hash)? {
+    if !verify_password_async(payload.current_password, user.password_hash.clone()).await? {
         return Err(AppError::Unauthorized(
             "Current password is incorrect".to_string(),
         ));
     }
 
-    let new_hash = hash_password(&payload.new_password)?;
+    let new_hash = hash_password_async(payload.new_password).await?;
     let new_tv = user.token_version.saturating_add(1);
     let now = Utc::now();
-
     users
         .update_one(
             doc! { "_id": user.id },

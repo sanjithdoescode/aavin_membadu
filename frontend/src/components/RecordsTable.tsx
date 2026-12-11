@@ -59,7 +59,7 @@ function SortHeader({
         onClick={() => onSort(sortKey)}
         className={cn(
           "-mx-1.5 inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 outline-none transition-colors duration-150 hover:bg-(--obsidian-dashboard-shell-muted) hover:text-(--obsidian-dashboard-shell-foreground) focus-visible:ring-2 focus-visible:ring-(--obsidian-dashboard-shell-ring)",
-          isActive && "text-(--obsidian-dashboard-shell-foreground)",
+          isActive && "font-medium text-(--obsidian-dashboard-shell-accent-text)",
         )}
       >
         {label}
@@ -388,7 +388,7 @@ export function RecordsTable({
   return (
     <table className="w-full border-collapse text-left text-sm">
       <thead>
-        <tr className="border-y border-(--obsidian-dashboard-shell-border) text-xs text-(--obsidian-dashboard-shell-text-subtle)">
+        <tr className="border-y border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-sidebar) text-xs text-(--obsidian-dashboard-shell-text-subtle)">
           <th scope="col" className="w-10 py-2.5 pl-3 pr-0 @lg/table:pl-4">
             <ShellCheckbox ref={selectAllRef} checked={allSelected} onChange={onToggleAll} label="Select all records in view" />
           </th>
