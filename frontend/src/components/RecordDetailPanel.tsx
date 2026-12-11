@@ -1,9 +1,9 @@
-import { CheckCircle2, CircleDashed, Download, Droplets, FileSpreadsheet, Pencil, Trash2 } from "lucide-react";
+import { Building2, CheckCircle2, CircleDashed, Download, Droplets, FileSpreadsheet, FileText, Pencil, Trash2 } from "lucide-react";
 import { DashboardButton } from "@/components/block/dashboard-shell";
 import { ShellDialog } from "@/components/shared/ObsidianPrimitives";
 import { downloadExportFile } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { CATEGORY_COLORS, type ColumnMeta, type MemberRecord, type VillageUser } from "@/types/membadu";
+import { CATEGORY_COLORS, type ColumnMeta, type CustomScheme, type MemberRecord } from "@/types/membadu";
 
 const numberFmt = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 });
 
@@ -11,8 +11,8 @@ export function RecordDetailPanel({
   record,
   open,
   isDark,
-  user,
   serviceColumns,
+  customSchemes = [],
   villageAvgMilk,
   onClose,
   onEdit,
@@ -21,8 +21,8 @@ export function RecordDetailPanel({
   record: MemberRecord | null;
   open: boolean;
   isDark: boolean;
-  user: VillageUser;
   serviceColumns: ColumnMeta[];
+  customSchemes?: CustomScheme[];
   villageAvgMilk: number;
   onClose: () => void;
   onEdit: (record: MemberRecord) => void;
@@ -30,14 +30,27 @@ export function RecordDetailPanel({
 }) {
   if (!record) return null;
 
-  const groupedServices = serviceColumns.reduce<Record<string, ColumnMeta[]>>((acc, col) => {
+  const customCols: ColumnMeta[] = customSchemes
+    .filter((cs) => cs.active || record.services[cs.key]?.received)
+    .map((cs, idx) => ({
+      column_no: 31 + idx,
+      key: cs.key,
+      label: `${cs.label} (${cs.code})`,
+      tamil_label: cs.tamil_label || cs.code,
+      section: "services",
+      category: cs.category || "Other / Custom",
+      description: cs.description,
+    }));
+
+  const allServices = [...serviceColumns, ...customCols];
+  const groupedServices = allServices.reduce<Record<string, ColumnMeta[]>>((acc, col) => {
     (acc[col.category] ??= []).push(col);
     return acc;
   }, {});
 
   const milkDiffPct =
     villageAvgMilk > 0 ? Math.round(((record.milk_quantity_liters - villageAvgMilk) / villageAvgMilk) * 100) : 0;
-  const servicePct = Math.round((record.services_count / 24) * 100);
+  const servicePct = allServices.length > 0 ? Math.round((record.services_count / allServices.length) * 100) : 0;
   const lactatingPct =
     record.total_milch_animals > 0 ? Math.round((record.milch_animals_in_milk / record.total_milch_animals) * 100) : 0;
 
@@ -55,17 +68,26 @@ export function RecordDetailPanel({
           <span>{record.member_name}</span>
         </span>
       }
-      subtitle={`${record.member_number} · ${user.village_name} (${user.society_code}) · Source: ${record.source_sheet}`}
+      subtitle={`${record.member_number} · ${record.society_name || record.village_id} (${record.society_code || record.village_id})`}
       headerExtra={
         <div className="flex items-center gap-1.5">
           <DashboardButton
             variant="secondary"
             size="sm"
-            onClick={() => downloadExportFile("xlsx", [record.id])}
+            onClick={() => void downloadExportFile("xlsx", [record.id], false, { village_id: record.village_id })}
             title="Export this record to Excel"
           >
             <Download aria-hidden />
             <span className="hidden sm:inline">Excel</span>
+          </DashboardButton>
+          <DashboardButton
+            variant="secondary"
+            size="sm"
+            onClick={() => void downloadExportFile("pdf", [record.id], false, { village_id: record.village_id })}
+            title="Export this record to PDF"
+          >
+            <FileText aria-hidden />
+            <span className="hidden sm:inline">PDF</span>
           </DashboardButton>
           <DashboardButton
             variant="secondary"
@@ -94,7 +116,6 @@ export function RecordDetailPanel({
       }
     >
       <div className="flex flex-col">
-        {/* Producer banner */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/35 px-5 py-4">
           <div className="flex items-center gap-3.5">
             <div className="flex size-12 shrink-0 items-center justify-center">
@@ -112,12 +133,16 @@ export function RecordDetailPanel({
                 </span>
               </div>
               <p className="mt-0.5 text-xs text-(--obsidian-dashboard-shell-text-subtle)">
-                உறுப்பினர் பெயர் / எண் · {user.village_name} ({user.village_name_tamil})
+                {record.village_id} · {record.society_name || "Society"} ({record.society_code || "MPCS"})
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-background) px-2.5 py-1 text-(--obsidian-dashboard-shell-text-muted)">
+              <Building2 className="size-3.5 text-[#278ecd]" />
+              {record.society_name || record.village_id}
+            </span>
             <span className="inline-flex items-center gap-1.5 rounded-md border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-background) px-2.5 py-1 text-(--obsidian-dashboard-shell-text-muted)">
               <FileSpreadsheet className="size-3.5 text-[#278ecd]" />
               {record.source_sheet}
@@ -125,7 +150,6 @@ export function RecordDetailPanel({
           </div>
         </div>
 
-        {/* Columns 1–6 KPI summary grid */}
         <div className="grid grid-cols-2 gap-px border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-border) sm:grid-cols-4">
           <div className="bg-(--obsidian-dashboard-shell-background) p-4">
             <span className="text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">4. Quantity of Milk Poured</span>
@@ -168,9 +192,11 @@ export function RecordDetailPanel({
           </div>
 
           <div className="bg-(--obsidian-dashboard-shell-background) p-4">
-            <span className="text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">Services Availed (Cols 7–30)</span>
+            <span className="text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">Services &amp; Schemes</span>
             <div className="mt-1.5 flex items-center gap-2">
-              <span className="text-lg font-medium tabular-nums">{record.services_count} / 24</span>
+              <span className="text-lg font-medium tabular-nums">
+                {record.services_count} / {allServices.length}
+              </span>
               <span className="text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">({servicePct}%)</span>
             </div>
             <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-(--obsidian-dashboard-shell-muted)">
@@ -179,12 +205,11 @@ export function RecordDetailPanel({
           </div>
         </div>
 
-        {/* Complete 24 Services Breakdown (Cols 7–30) */}
         <div className="p-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-xs font-medium uppercase tracking-[1px] text-(--obsidian-dashboard-shell-text-subtle)">
-                Details of Services Provided / Received (Columns 7–30)
+                Details of Services &amp; Schemes Provided (Columns 7–{allServices.length + 6})
               </h3>
               <p className="mt-0.5 text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
                 உறுப்பினர்களுக்கு வழங்கப்படும் / பெறப்பட்ட சேவைகளின் விவரம்

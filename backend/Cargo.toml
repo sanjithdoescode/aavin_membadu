@@ -21,4 +21,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 calamine = "0.39"
 rust_xlsxwriter = "0.84"
 csv = "1.3"
+pdf-writer = "0.15"
 thiserror = "2"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

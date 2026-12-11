@@ -206,21 +206,6 @@ export function Navbar({ currentRoute, onNavigate, isAuthenticated, activeVillag
           >
             {ctaLabel}
           </button>
-
-          <a
-            href={currentRoute === "/" ? "#village-portal" : "/"}
-            onClick={(e) => {
-              if (currentRoute !== "/") {
-                e.preventDefault();
-                onNavigate("/");
-              }
-            }}
-            className="flex items-center gap-2 bg-white/10 hover:bg-white/20 border border-zinc-600 rounded-full px-4 py-2 transition-all duration-300 whitespace-nowrap"
-            title="30 Register Columns across 5 Madurai Societies"
-          >
-            <span className="h-2 w-2 rounded-full bg-[#81bf41]" />
-            <span className="text-white font-medium text-sm">30 Cols · 5</span>
-          </a>
         </motion.div>
       </motion.div>
 

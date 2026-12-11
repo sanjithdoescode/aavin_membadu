@@ -6,15 +6,18 @@ import { cn } from "@/lib/utils";
 import {
   CATEGORY_COLORS,
   type ColumnMeta,
+  type CustomScheme,
   type MemberRecord,
+  type MilkSocietyInfo,
   type ServiceEntry,
   type UpsertMemberPayload,
+  type VillageInfo,
   type VillageUser,
 } from "@/types/membadu";
 
-function makeInitialServices(serviceColumns: ColumnMeta[], existing?: Record<string, ServiceEntry>): Record<string, ServiceEntry> {
+function makeInitialServices(allCols: ColumnMeta[], existing?: Record<string, ServiceEntry>): Record<string, ServiceEntry> {
   const out: Record<string, ServiceEntry> = {};
-  for (const col of serviceColumns) {
+  for (const col of allCols) {
     const prev = existing?.[col.key];
     out[col.key] = {
       received: !!prev?.received,
@@ -26,21 +29,72 @@ function makeInitialServices(serviceColumns: ColumnMeta[], existing?: Record<str
 
 export function RecordFormView({
   user,
+  villages,
+  milkSocieties,
   serviceColumns,
+  customSchemes = [],
+  defaultVillageId,
+  defaultSocietyId,
   nextSlNo,
   editingRecord,
   onSaved,
   onCancel,
 }: {
   user: VillageUser;
+  villages: VillageInfo[];
+  milkSocieties: MilkSocietyInfo[];
   serviceColumns: ColumnMeta[];
+  customSchemes?: CustomScheme[];
+  defaultVillageId?: string;
+  defaultSocietyId?: string;
   nextSlNo: number;
   editingRecord: MemberRecord | null;
   onSaved: (record: MemberRecord, addAnother: boolean) => void;
   onCancel: () => void;
 }) {
   const isEditing = editingRecord !== null;
+  const isAdmin = user.role === "admin";
+  const isSocietyUser = user.role === "society_user";
 
+  const combinedServiceCols = useMemo<ColumnMeta[]>(() => {
+    const customCols: ColumnMeta[] = customSchemes
+      .filter((c) => c.active || editingRecord?.services[c.key]?.received)
+      .map((c, idx) => ({
+        column_no: 31 + idx,
+        key: c.key,
+        label: `${c.label} (${c.code})`,
+        tamil_label: c.tamil_label || c.code,
+        section: "services",
+        category: c.category || "Other / Custom",
+        description: c.description || `Custom scheme effective ${c.effective_from}`,
+      }));
+    return [...serviceColumns, ...customCols];
+  }, [customSchemes, editingRecord, serviceColumns]);
+
+  const initialVillageId =
+    editingRecord?.village_id ??
+    (isAdmin
+      ? defaultVillageId && defaultVillageId !== "all"
+        ? defaultVillageId
+        : villages[0]?.id ?? "thirumanagalam"
+      : user.village_id);
+
+  const [villageId, setVillageId] = useState<string>(initialVillageId);
+
+  const villageSocieties = useMemo(
+    () => milkSocieties.filter((s) => s.village_id === villageId),
+    [milkSocieties, villageId],
+  );
+
+  const initialSocId =
+    editingRecord?.society_id ??
+    (isSocietyUser
+      ? user.society_id ?? ""
+      : defaultSocietyId && defaultSocietyId !== "all" && villageSocieties.some((s) => s.society_id === defaultSocietyId)
+        ? defaultSocietyId
+        : villageSocieties[0]?.society_id ?? "");
+
+  const [societyId, setSocietyId] = useState<string>(initialSocId);
   const [slNo, setSlNo] = useState<string>(String(editingRecord?.sl_no ?? nextSlNo));
   const [memberNumber, setMemberNumber] = useState<string>(editingRecord?.member_number ?? "");
   const [memberName, setMemberName] = useState<string>(editingRecord?.member_name ?? "");
@@ -50,7 +104,7 @@ export function RecordFormView({
   const [sourceSheet, setSourceSheet] = useState<string>(editingRecord?.source_sheet ?? "Manual Entry");
   const [remarks, setRemarks] = useState<string>(editingRecord?.remarks ?? "");
   const [services, setServices] = useState<Record<string, ServiceEntry>>(() =>
-    makeInitialServices(serviceColumns, editingRecord?.services),
+    makeInitialServices(combinedServiceCols, editingRecord?.services),
   );
 
   const [serviceCategory, setServiceCategory] = useState<string>("all");
@@ -59,13 +113,13 @@ export function RecordFormView({
   const [error, setError] = useState<string | null>(null);
 
   const categories = useMemo(() => {
-    const set = new Set(serviceColumns.map((c) => c.category));
+    const set = new Set(combinedServiceCols.map((c) => c.category));
     return ["all", ...Array.from(set)];
-  }, [serviceColumns]);
+  }, [combinedServiceCols]);
 
   const filteredServices = useMemo(() => {
     const q = serviceSearch.trim().toLowerCase();
-    return serviceColumns.filter((col) => {
+    return combinedServiceCols.filter((col) => {
       if (serviceCategory !== "all" && col.category !== serviceCategory) return false;
       if (!q) return true;
       return (
@@ -75,12 +129,18 @@ export function RecordFormView({
         String(col.column_no) === q
       );
     });
-  }, [serviceCategory, serviceColumns, serviceSearch]);
+  }, [combinedServiceCols, serviceCategory, serviceSearch]);
 
   const selectedServiceCount = useMemo(
     () => Object.values(services).filter((s) => s.received).length,
     [services],
   );
+
+  const handleVillageChange = (newVillageId: string) => {
+    setVillageId(newVillageId);
+    const first = milkSocieties.find((s) => s.village_id === newVillageId);
+    setSocietyId(first?.society_id ?? "");
+  };
 
   const toggleService = (key: string) => {
     setServices((prev) => ({
@@ -113,7 +173,7 @@ export function RecordFormView({
   };
 
   const clearAllServices = () => {
-    setServices(makeInitialServices(serviceColumns));
+    setServices(makeInitialServices(combinedServiceCols));
   };
 
   const handleSubmit = async (e: FormEvent, addAnother = false) => {
@@ -121,7 +181,7 @@ export function RecordFormView({
     setError(null);
 
     const parsedSl = Number.parseInt(slNo, 10);
-    const parsedMilk = Number.parseFloat(milkQty || "0");
+    const parsedMilk = Number.parseFloat(milkQty);
     const parsedInMilk = Number.parseInt(inMilk || "0", 10);
     const parsedDry = Number.parseInt(dry || "0", 10);
 
@@ -137,18 +197,25 @@ export function RecordFormView({
       setError("Member Name is required.");
       return;
     }
-    if (!Number.isFinite(parsedMilk) || parsedMilk < 0) {
+    if (!milkQty.trim() || !Number.isFinite(parsedMilk) || parsedMilk < 0) {
       setError("Quantity of Milk Poured must be 0 or greater.");
       return;
     }
+    if (!Number.isFinite(parsedInMilk) || parsedInMilk < 0 || !Number.isFinite(parsedDry) || parsedDry < 0) {
+      setError("Animal counts must be zero or positive integers.");
+      return;
+    }
 
+    const resolvedSocietyId = societyId || villageSocieties[0]?.society_id || undefined;
     const payload: UpsertMemberPayload = {
       sl_no: parsedSl,
       member_number: memberNumber.trim(),
       member_name: memberName.trim(),
       milk_quantity_liters: parsedMilk,
-      milch_animals_in_milk: Math.max(0, Number.isFinite(parsedInMilk) ? parsedInMilk : 0),
-      milch_animals_dry: Math.max(0, Number.isFinite(parsedDry) ? parsedDry : 0),
+      milch_animals_in_milk: parsedInMilk,
+      milch_animals_dry: parsedDry,
+      village_id: villageId,
+      society_id: resolvedSocietyId,
       services,
       source_sheet: sourceSheet.trim() || "Manual Entry",
       remarks: remarks.trim() || null,
@@ -168,7 +235,7 @@ export function RecordFormView({
         setInMilk("1");
         setDry("0");
         setRemarks("");
-        setServices(makeInitialServices(serviceColumns));
+        setServices(makeInitialServices(combinedServiceCols));
       }
       onSaved(saved, addAnother);
     } catch (err) {
@@ -184,17 +251,16 @@ export function RecordFormView({
 
   return (
     <form onSubmit={(e) => handleSubmit(e, false)} className="mx-auto flex w-full max-w-5xl flex-col gap-5 p-4 sm:p-6">
-      {/* Header banner */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 p-4">
         <div>
           <span className="text-[11px] font-medium uppercase tracking-[1px] text-(--obsidian-dashboard-shell-text-subtle)">
-            {user.village_name} ({user.society_code}) · {isEditing ? "Edit Member Record" : "Simplified New Member Entry"}
+            {villageId.toUpperCase()} · {isEditing ? "Edit Member Record" : "New Member Entry"}
           </span>
           <h2 className="mt-1 text-base font-medium">
             {isEditing ? `Updating ${editingRecord.member_name} (#${editingRecord.sl_no})` : "Create New Producer Record"}
           </h2>
           <p className="mt-0.5 text-xs text-(--obsidian-dashboard-shell-text-subtle)">
-            Enter Columns 1–6 member &amp; milk quantities, then click any applicable services from Columns 7–30.
+            Assign the Milk Society, enter Columns 1–6 parameters, and toggle applicable services &amp; dynamic schemes.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -229,16 +295,49 @@ export function RecordFormView({
         </div>
       )}
 
-      {/* Section 1: Core Parameters (Cols 1–6) */}
+      {/* Section 1: Core Parameters (Cols 1–6 + Society) */}
       <section className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border)">
         <div className="flex items-center justify-between border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/50 px-4 py-2.5">
-          <span className="text-xs font-medium">Part 1 · Core Member &amp; Milk Parameters (Columns 1–6)</span>
+          <span className="text-xs font-medium">Part 1 · Society Assignment &amp; Core Parameters (Columns 1–6)</span>
           <span className="text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
             Total Herd: <strong className="tabular-nums text-(--obsidian-dashboard-shell-foreground)">{totalAnimalsPreview}</strong> animals
           </span>
         </div>
 
         <div className="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 lg:grid-cols-3">
+          {isAdmin && (
+            <FieldBox label="Village" tamil="கிராமம்" required>
+              <select
+                value={villageId}
+                disabled={isEditing}
+                onChange={(e) => handleVillageChange(e.target.value)}
+                className={inputClass}
+              >
+                {villages.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.name} ({v.society_code})
+                  </option>
+                ))}
+              </select>
+            </FieldBox>
+          )}
+
+          <FieldBox label="Milk Society" tamil="பால் சங்கம்" required>
+            <select
+              value={societyId || villageSocieties[0]?.society_id || ""}
+              disabled={isSocietyUser}
+              onChange={(e) => setSocietyId(e.target.value)}
+              required
+              className={inputClass}
+            >
+              {villageSocieties.map((s) => (
+                <option key={s.society_id} value={s.society_id}>
+                  {s.code} · {s.name}
+                </option>
+              ))}
+            </select>
+          </FieldBox>
+
           <FieldBox label="1. Sl. No." tamil="வ.எண்" required>
             <input
               type="number"
@@ -255,7 +354,7 @@ export function RecordFormView({
               type="text"
               value={memberNumber}
               onChange={(e) => setMemberNumber(e.target.value)}
-              placeholder={`e.g. ${user.village_id.slice(0, 3).toUpperCase()}-1015`}
+              placeholder={`e.g. ${villageId.slice(0, 3).toUpperCase()}-1015`}
               required
               className={inputClass}
             />
@@ -319,7 +418,7 @@ export function RecordFormView({
             />
           </FieldBox>
 
-          <div className="sm:col-span-2">
+          <div className={isAdmin ? "sm:col-span-2 lg:col-span-3" : "sm:col-span-2"}>
             <FieldBox label="Optional Remarks" tamil="கூடுதல் குறிப்பு">
               <input
                 type="text"
@@ -333,18 +432,20 @@ export function RecordFormView({
         </div>
       </section>
 
-      {/* Section 2: Services Provided / Received (Cols 7–30) */}
+      {/* Section 2: Services Provided / Received + Custom Schemes */}
       <section className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border)">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/50 px-4 py-2.5">
           <div>
-            <span className="text-xs font-medium">Part 2 · Services Provided / Received (Columns 7–30)</span>
+            <span className="text-xs font-medium">
+              Part 2 · Services &amp; Dynamic Schemes (Columns 7–{30 + customSchemes.filter((c) => c.active).length})
+            </span>
             <p className="text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
-              Click any card to toggle service status. Optional value/quantity can be typed once enabled.
+              Click any card to toggle service status. Optional amount, quantity, or note can be entered once enabled.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="inline-flex items-center rounded-md border border-(--obsidian-dashboard-shell-border-strong) bg-(--obsidian-dashboard-shell-background) px-2 py-1 text-xs font-medium tabular-nums">
-              {selectedServiceCount} / 24 selected
+              {selectedServiceCount} / {combinedServiceCols.length} selected
             </span>
             <DashboardButton
               type="button"
@@ -359,7 +460,7 @@ export function RecordFormView({
               type="button"
               variant="secondary"
               size="sm"
-              onClick={() => applyPreset(serviceColumns.map((c) => c.key))}
+              onClick={() => applyPreset(combinedServiceCols.map((c) => c.key))}
             >
               <CheckCheck aria-hidden />
               Select All
@@ -380,6 +481,7 @@ export function RecordFormView({
                 <button
                   key={cat}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setServiceCategory(cat)}
                   className={cn(
                     "cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
@@ -388,7 +490,7 @@ export function RecordFormView({
                       : "text-(--obsidian-dashboard-shell-text-subtle) hover:bg-(--obsidian-dashboard-shell-hover) hover:text-(--obsidian-dashboard-shell-foreground)",
                   )}
                 >
-                  {cat === "all" ? "All 24 Services" : cat}
+                  {cat === "all" ? `All ${combinedServiceCols.length} Services` : cat}
                 </button>
               );
             })}
@@ -400,13 +502,12 @@ export function RecordFormView({
               type="search"
               value={serviceSearch}
               onChange={(e) => setServiceSearch(e.target.value)}
-              placeholder="Filter 24 services..."
+              placeholder="Filter services & schemes..."
               className="h-8 w-full rounded-md bg-(--obsidian-dashboard-shell-control) pl-8 pr-2.5 text-xs shadow-(--obsidian-dashboard-shell-control-shadow) outline-none placeholder:text-(--obsidian-dashboard-shell-text-subtle) focus-visible:ring-2 focus-visible:ring-(--obsidian-dashboard-shell-ring)"
             />
           </div>
         </div>
 
-        {/* 24 Service Cards */}
         <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
           {filteredServices.map((col) => {
             const entry = services[col.key] ?? { received: false, detail: "" };
@@ -424,6 +525,7 @@ export function RecordFormView({
               >
                 <button
                   type="button"
+                  aria-pressed={active}
                   onClick={() => toggleService(col.key)}
                   className="flex w-full cursor-pointer items-start justify-between gap-2 text-left outline-none"
                 >
@@ -431,7 +533,7 @@ export function RecordFormView({
                     <div className="flex items-center gap-1.5">
                       <span className="size-1.5 shrink-0 rounded-full" style={{ backgroundColor: catColor }} />
                       <span className="font-mono text-[10px] text-(--obsidian-dashboard-shell-text-subtle)">
-                        Col {col.column_no}
+                        {col.column_no <= 30 ? `Col ${col.column_no}` : "Dynamic"}
                       </span>
                     </div>
                     <div className="mt-1 text-xs font-medium leading-snug text-(--obsidian-dashboard-shell-foreground)">
@@ -474,16 +576,15 @@ export function RecordFormView({
         </div>
       </section>
 
-      {/* Bottom Sticky Submit Bar */}
       <div className="sticky bottom-3 z-10 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--obsidian-dashboard-shell-border-strong) bg-(--obsidian-dashboard-shell-menu) px-4 py-2.5 shadow-(--obsidian-dashboard-shell-menu-shadow) backdrop-blur-xl">
         <span className="text-xs text-(--obsidian-dashboard-shell-text-muted)">
           {memberName.trim() ? (
             <>
               Ready to save <strong className="text-(--obsidian-dashboard-shell-foreground)">{memberName}</strong> ·{" "}
-              <span className="tabular-nums">{selectedServiceCount}/24</span> services
+              <span className="tabular-nums">{selectedServiceCount}/{combinedServiceCols.length}</span> services
             </>
           ) : (
-            "Fill Columns 1–6 and select applicable services"
+            "Assign Milk Society, fill Columns 1–6 and select applicable services"
           )}
         </span>
         <div className="flex items-center gap-2">

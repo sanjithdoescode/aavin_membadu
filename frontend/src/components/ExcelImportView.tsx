@@ -1,19 +1,59 @@
 import { AlertTriangle, CheckCircle2, Download, FileSpreadsheet, Upload } from "lucide-react";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { DashboardButton } from "@/components/block/dashboard-shell";
 import { commitSpreadsheetImport, downloadExportFile, previewSpreadsheetImport } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import type { ImportPreviewResponse, VillageUser } from "@/types/membadu";
+import type {
+  CustomScheme,
+  ImportPreviewResponse,
+  MilkSocietyInfo,
+  VillageInfo,
+  VillageUser,
+} from "@/types/membadu";
 
 export function ExcelImportView({
   user,
+  villages,
+  milkSocieties,
+  customSchemes = [],
+  defaultVillageId,
+  defaultSocietyId,
   onImported,
   onBackToRecords,
 }: {
   user: VillageUser;
+  villages: VillageInfo[];
+  milkSocieties: MilkSocietyInfo[];
+  customSchemes?: CustomScheme[];
+  defaultVillageId?: string;
+  defaultSocietyId?: string;
   onImported: (message: string) => void;
   onBackToRecords: () => void;
 }) {
+  const isAdmin = user.role === "admin";
+  const isSocietyUser = user.role === "society_user";
+
+  const [villageId, setVillageId] = useState<string>(
+    isAdmin
+      ? defaultVillageId && defaultVillageId !== "all"
+        ? defaultVillageId
+        : villages[0]?.id ?? "thirumanagalam"
+      : user.village_id,
+  );
+
+  const villageSocieties = useMemo(
+    () => milkSocieties.filter((s) => s.village_id === villageId),
+    [milkSocieties, villageId],
+  );
+
+  const [societyId, setSocietyId] = useState<string>(
+    isSocietyUser
+      ? user.society_id ?? ""
+      : defaultSocietyId && defaultSocietyId !== "all"
+        ? defaultSocietyId
+        : villageSocieties[0]?.society_id ?? "",
+  );
+
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [parsing, setParsing] = useState(false);
@@ -22,11 +62,14 @@ export function ExcelImportView({
   const [preview, setPreview] = useState<ImportPreviewResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const totalServiceSlots = 24 + customSchemes.filter((c) => c.active).length;
+
   const handleFile = async (file: File) => {
     setError(null);
     setParsing(true);
     try {
-      const result = await previewSpreadsheetImport(file);
+      const resolvedSoc = societyId || villageSocieties[0]?.society_id;
+      const result = await previewSpreadsheetImport(file, villageId, resolvedSoc);
       setPreview(result);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to parse spreadsheet");
@@ -40,10 +83,11 @@ export function ExcelImportView({
     setError(null);
     setCommitting(true);
     try {
-      const res = await commitSpreadsheetImport(mode, preview.rows);
+      const resolvedSoc = societyId || villageSocieties[0]?.society_id;
+      const res = await commitSpreadsheetImport(mode, preview.rows, villageId, resolvedSoc);
       setPreview(null);
       onImported(
-        `Consolidated ${res.inserted} new and ${res.updated} updated records (${res.skipped} skipped) into ${user.village_name}`,
+        `Consolidated ${res.inserted} new and ${res.updated} updated records (${res.skipped} skipped) into ${villageId}`,
       );
       onBackToRecords();
     } catch (err) {
@@ -58,26 +102,80 @@ export function ExcelImportView({
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 p-4">
         <div>
           <span className="text-[11px] font-medium uppercase tracking-[1px] text-(--obsidian-dashboard-shell-text-subtle)">
-            Multi-Sheet Excel Consolidation · {user.village_name}
+            Multi-Sheet Excel Consolidation · {villageId}
           </span>
           <h2 className="mt-1 text-base font-medium">Import &amp; Unify Excel / CSV Registers</h2>
           <p className="mt-0.5 text-xs text-(--obsidian-dashboard-shell-text-subtle)">
-            Upload `.xlsx`, `.xls`, `.ods`, or `.csv` files. Multi-sheet workbooks are scanned sheet-by-sheet and auto-mapped to Columns 1–30 (including Tamil headers and Column 25).
+            Upload `.xlsx`, `.xls`, `.ods`, or `.csv` (up to 25 MB). Multi-sheet workbooks auto-map Milk Society, Columns 1–30 (Tamil + English), and dynamic custom schemes.
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <DashboardButton variant="secondary" size="sm" onClick={() => void downloadExportFile("xlsx", undefined, true)}>
+          <DashboardButton
+            variant="secondary"
+            size="sm"
+            onClick={() => void downloadExportFile("xlsx", undefined, true, { village_id: villageId })}
+          >
             <Download aria-hidden />
-            Blank 30-Col Template
+            Blank Template
           </DashboardButton>
-          <DashboardButton variant="secondary" size="sm" onClick={() => void downloadExportFile("xlsx")}>
+          <DashboardButton
+            variant="secondary"
+            size="sm"
+            onClick={() => void downloadExportFile("xlsx", undefined, false, { village_id: villageId, society_id: societyId })}
+          >
             <Download aria-hidden />
-            Export Current .xlsx
+            Export .xlsx
           </DashboardButton>
           <DashboardButton variant="secondary" size="sm" onClick={onBackToRecords}>
             Back to Records
           </DashboardButton>
         </div>
+      </div>
+
+      {/* Target Village & Default Milk Society Selector */}
+      <div className="grid grid-cols-1 gap-3 rounded-xl border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-background) p-4 sm:grid-cols-2">
+        {isAdmin && (
+          <label className="flex flex-col gap-1 text-xs">
+            <span className="font-medium text-(--obsidian-dashboard-shell-text-muted)">Target Village</span>
+            <select
+              value={villageId}
+              onChange={(e) => {
+                const vid = e.target.value;
+                setVillageId(vid);
+                const first = milkSocieties.find((s) => s.village_id === vid);
+                setSocietyId(first?.society_id ?? "");
+                setPreview(null);
+              }}
+              className="h-9 rounded-md bg-(--obsidian-dashboard-shell-control) px-2.5 text-xs shadow-(--obsidian-dashboard-shell-control-shadow) outline-none"
+            >
+              {villages.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.name} ({v.society_code})
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <label className="flex flex-col gap-1 text-xs">
+          <span className="font-medium text-(--obsidian-dashboard-shell-text-muted)">
+            Default Milk Society (used when sheet has no Society column)
+          </span>
+          <select
+            value={societyId || villageSocieties[0]?.society_id || ""}
+            disabled={isSocietyUser}
+            onChange={(e) => {
+              setSocietyId(e.target.value);
+              setPreview(null);
+            }}
+            className="h-9 rounded-md bg-(--obsidian-dashboard-shell-control) px-2.5 text-xs shadow-(--obsidian-dashboard-shell-control-shadow) outline-none"
+          >
+            {villageSocieties.map((s) => (
+              <option key={s.society_id} value={s.society_id}>
+                {s.code} · {s.name}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
 
       {/* Dropzone */}
@@ -108,7 +206,7 @@ export function ExcelImportView({
             {parsing ? "Parsing Excel sheets in Rust backend..." : "Drop an Excel (.xlsx / .xls) or CSV file here"}
           </p>
           <p className="mt-1 text-xs text-(--obsidian-dashboard-shell-text-subtle)">
-            Supports English &amp; Tamil headers (வ.எண், உறுப்பினர் எண், உறுப்பினர் பெயர், Columns 7–30) or raw 30-column sheets.
+            Supports English &amp; Tamil headers (வ.எண், உறுப்பினர் எண், உறுப்பினர் பெயர், பால் சங்கம், Columns 7–30) or raw 30-column sheets.
           </p>
         </div>
         <input
@@ -138,7 +236,6 @@ export function ExcelImportView({
 
       {preview && (
         <div className="flex flex-col gap-4">
-          {/* Preview Summary Strip */}
           <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-border) sm:grid-cols-4">
             <div className="bg-(--obsidian-dashboard-shell-background) p-3.5">
               <span className="text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">File / Sheets</span>
@@ -168,7 +265,6 @@ export function ExcelImportView({
             </div>
           </div>
 
-          {/* Conflict Mode + Commit Actions */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--obsidian-dashboard-shell-border) p-4">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="text-(--obsidian-dashboard-shell-text-muted)">When Member Number already exists:</span>
@@ -208,7 +304,6 @@ export function ExcelImportView({
             </div>
           </div>
 
-          {/* Parsed Rows Preview Table */}
           <div className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border)">
             <div className="border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-2.5 text-xs font-medium">
               Preview ({preview.rows.length} parsed rows)
@@ -218,6 +313,7 @@ export function ExcelImportView({
                 <thead>
                   <tr className="border-b border-(--obsidian-dashboard-shell-border) text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
                     <th className="px-3 py-2 font-normal">Status</th>
+                    <th className="px-3 py-2 font-normal">Milk Society</th>
                     <th className="px-3 py-2 font-normal">Sheet</th>
                     <th className="px-3 py-2 font-normal">Sl. No.</th>
                     <th className="px-3 py-2 font-normal">Member No.</th>
@@ -249,6 +345,9 @@ export function ExcelImportView({
                             </span>
                           )}
                         </td>
+                        <td className="max-w-36 truncate px-3 py-2 text-(--obsidian-dashboard-shell-text-muted)">
+                          {r.society_name || "Default"}
+                        </td>
                         <td className="max-w-36 truncate px-3 py-2 text-(--obsidian-dashboard-shell-text-muted)">{r.sheet_name}</td>
                         <td className="px-3 py-2 font-mono tabular-nums">{r.sl_no}</td>
                         <td className="px-3 py-2 font-mono">{r.member_number}</td>
@@ -257,7 +356,9 @@ export function ExcelImportView({
                         <td className="px-3 py-2 tabular-nums">
                           {r.milch_animals_in_milk} / {r.milch_animals_dry}
                         </td>
-                        <td className="px-3 py-2 tabular-nums">{svcCount} / 24</td>
+                        <td className="px-3 py-2 tabular-nums">
+                          {svcCount} / {totalServiceSlots}
+                        </td>
                       </tr>
                     );
                   })}
