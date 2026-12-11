@@ -79,9 +79,10 @@ fn wrap_text(s: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     lines
 }
 
-fn draw_rect(content: &mut Content, x: f32, y: f32, w: f32, h: f32, r: f32, g: f32, b: f32) {
+fn draw_rect(content: &mut Content, rect: (f32, f32, f32, f32), rgb: (f32, f32, f32)) {
+    let (x, y, w, h) = rect;
     content.save_state();
-    content.set_fill_rgb(r, g, b);
+    content.set_fill_rgb(rgb.0, rgb.1, rgb.2);
     content.rect(x, y, w, h);
     content.fill_nonzero();
     content.restore_state();
@@ -110,24 +111,24 @@ fn draw_text(
 fn summarize_services(record: &MemberRecordDto, custom_schemes: &[CustomSchemeDoc]) -> String {
     let mut items = Vec::new();
     for col in SERVICE_COLUMNS {
-        if let Some(entry) = record.services.get(col.key) {
-            if entry.received {
-                if let Some(ref detail) = entry.detail {
-                    items.push(format!("{}: {}", col.label, detail));
-                } else {
-                    items.push(col.label.to_string());
-                }
+        if let Some(entry) = record.services.get(col.key)
+            && entry.received
+        {
+            if let Some(ref detail) = entry.detail {
+                items.push(format!("{}: {}", col.label, detail));
+            } else {
+                items.push(col.label.to_string());
             }
         }
     }
     for scheme in custom_schemes {
-        if let Some(entry) = record.services.get(&scheme.key) {
-            if entry.received {
-                if let Some(ref detail) = entry.detail {
-                    items.push(format!("{}: {}", scheme.label, detail));
-                } else {
-                    items.push(scheme.label.clone());
-                }
+        if let Some(entry) = record.services.get(&scheme.key)
+            && entry.received
+        {
+            if let Some(ref detail) = entry.detail {
+                items.push(format!("{}: {}", scheme.label, detail));
+            } else {
+                items.push(scheme.label.clone());
             }
         }
     }
@@ -192,7 +193,7 @@ pub fn build_records_pdf(
     let start_page = |page_num: usize| -> (Content, f32) {
         let mut c = Content::new();
         // Top banner
-        draw_rect(&mut c, 0.0, PAGE_H - 52.0, PAGE_W, 52.0, 0.153, 0.557, 0.804);
+        draw_rect(&mut c, (0.0, PAGE_H - 52.0, PAGE_W, 52.0), (0.153, 0.557, 0.804));
         draw_text(
             &mut c,
             "F2",
@@ -225,7 +226,7 @@ pub fn build_records_pdf(
 
     let draw_table_header = |c: &mut Content, top_y: f32| -> f32 {
         let h = 20.0;
-        draw_rect(c, MARGIN_L, top_y - h, CONTENT_W, h, 0.10, 0.25, 0.42);
+        draw_rect(c, (MARGIN_L, top_y - h, CONTENT_W, h), (0.10, 0.25, 0.42));
         let mut x = MARGIN_L + 4.0;
         for (i, title) in col_titles.iter().enumerate() {
             draw_text(c, "F2", 8.0, x, top_y - 13.5, title, (1.0, 1.0, 1.0));
@@ -260,7 +261,7 @@ pub fn build_records_pdf(
     ];
     for (idx, (label, val, sub)) in kpis.iter().enumerate() {
         let kx = MARGIN_L + idx as f32 * (kpi_w + kpi_gap);
-        draw_rect(&mut cur, kx, cur_y - kpi_h, kpi_w, kpi_h, 0.95, 0.97, 0.99);
+        draw_rect(&mut cur, (kx, cur_y - kpi_h, kpi_w, kpi_h), (0.95, 0.97, 0.99));
         draw_text(&mut cur, "F2", 7.0, kx + 8.0, cur_y - 12.0, label, (0.35, 0.43, 0.52));
         draw_text(&mut cur, "F2", 12.0, kx + 8.0, cur_y - 26.0, val, (0.08, 0.14, 0.22));
         draw_text(&mut cur, "F1", 7.0, kx + 8.0, cur_y - 36.0, sub, (0.42, 0.50, 0.58));
@@ -279,7 +280,7 @@ pub fn build_records_pdf(
             (0.08, 0.14, 0.22),
         );
         cur_y -= 16.0;
-        draw_rect(&mut cur, MARGIN_L, cur_y - 16.0, CONTENT_W, 16.0, 0.90, 0.94, 0.98);
+        draw_rect(&mut cur, (MARGIN_L, cur_y - 16.0, CONTENT_W, 16.0), (0.90, 0.94, 0.98));
         let sw = [320.0, 90.0, 120.0, 90.0, 80.0, 86.0];
         let stitles = ["Milk Society", "Members", "Milk Poured (L)", "In Milk", "Dry", "Services"];
         let mut sx = MARGIN_L + 4.0;
@@ -294,7 +295,7 @@ pub fn build_records_pdf(
                 break;
             }
             if r_idx % 2 == 1 {
-                draw_rect(&mut cur, MARGIN_L, cur_y - 14.0, CONTENT_W, 14.0, 0.97, 0.98, 1.0);
+                draw_rect(&mut cur, (MARGIN_L, cur_y - 14.0, CONTENT_W, 14.0), (0.97, 0.98, 1.0));
             }
             let vals = [
                 truncate_chars(&sanitize_pdf_text(label), 54),
@@ -364,7 +365,7 @@ pub fn build_records_pdf(
         }
 
         if idx % 2 == 1 {
-            draw_rect(&mut cur, MARGIN_L, y - row_h, CONTENT_W, row_h, 0.965, 0.978, 0.992);
+            draw_rect(&mut cur, (MARGIN_L, y - row_h, CONTENT_W, row_h), (0.965, 0.978, 0.992));
         }
 
         let society_display = if !r.society_name.is_empty() {

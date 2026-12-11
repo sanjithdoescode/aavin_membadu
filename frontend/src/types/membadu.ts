@@ -343,7 +343,7 @@ export type ImportRowCandidate = {
   milch_animals_dry: number;
   services: Record<string, ServiceEntry>;
   status: "new" | "existing";
-  warnings: string[];
+  warnings?: string[];
 };
 
 export type MatchedColumnInfo = {

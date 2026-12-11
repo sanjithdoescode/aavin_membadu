@@ -61,28 +61,53 @@ export function OrgHierarchyView({
   const [vilCode, setVilCode] = useState("");
   const [vilBmc, setVilBmc] = useState("THM-BMC");
 
+  const applyHierarchy = useCallback((res: OrgHierarchyResponse) => {
+    setHierarchy(res);
+    if (res.villages.length > 0) {
+      setSocVillage((cur) => (res.villages.some((v) => v.id === cur) ? cur : res.villages[0].id));
+    }
+    if (res.bmcs.length > 0) {
+      setVilBmc((cur) => (res.bmcs.some((b) => b.code === cur) ? cur : res.bmcs[0].code));
+    }
+  }, []);
+
   const loadHierarchy = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const res = await fetchOrgHierarchy();
-      setHierarchy(res);
-      if (res.villages.length > 0 && !res.villages.some((v) => v.id === socVillage)) {
-        setSocVillage(res.villages[0].id);
-      }
-      if (res.bmcs.length > 0 && !res.bmcs.some((b) => b.code === vilBmc)) {
-        setVilBmc(res.bmcs[0].code);
-      }
+      applyHierarchy(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load organization hierarchy");
     } finally {
       setLoading(false);
     }
-  }, [socVillage, vilBmc]);
+  }, [applyHierarchy]);
 
   useEffect(() => {
-    void loadHierarchy();
-  }, [loadHierarchy]);
+    let cancelled = false;
+    const run = async () => {
+      try {
+        const res = await fetchOrgHierarchy();
+        if (!cancelled) {
+          applyHierarchy(res);
+          setError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load organization hierarchy");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyHierarchy]);
 
   const handleCreateSociety = async (e: FormEvent) => {
     e.preventDefault();

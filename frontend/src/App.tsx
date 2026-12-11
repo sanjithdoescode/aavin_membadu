@@ -59,6 +59,7 @@ import { RecordFormView } from "@/components/RecordFormView";
 import { RecordsTable, type RecordSortKey, type RecordSortState } from "@/components/RecordsTable";
 import { SchemaGuideView } from "@/components/SchemaGuideView";
 import { SchemesManagerView } from "@/components/SchemesManagerView";
+import { ErrorBoundary } from "@/components/shared/ErrorBoundary";
 import {
   BarDivider,
   EmptyState,
@@ -382,14 +383,68 @@ export function App() {
 
   useEffect(() => {
     if (!user) return;
-    void refreshRecords();
-  }, [refreshRecords, user]);
+    let cancelled = false;
+    const run = async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setLoadingRecords(true);
+      try {
+        const res = await fetchRecords({
+          ...activeFilterParams,
+          sort: sort.key,
+          order: sort.order,
+          page,
+          limit,
+        });
+        if (cancelled) return;
+        setRecords(res.records);
+        setSummary(res.summary);
+        setPagination(res.pagination);
+      } catch (err) {
+        if (!cancelled) {
+          showToast(err instanceof Error ? err.message : "Failed to load records");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingRecords(false);
+        }
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFilterParams, limit, page, showToast, sort.key, sort.order, user]);
 
   useEffect(() => {
-    if (user && view === "analytics") {
-      void refreshAnalytics();
-    }
-  }, [refreshAnalytics, user, view]);
+    if (!user || view !== "analytics") return;
+    let cancelled = false;
+    const run = async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setLoadingAnalytics(true);
+      try {
+        const effectiveVillage = isAdmin ? villageFilter : user.village_id;
+        const effectiveSociety = isSocietyUser && user.society_id ? user.society_id : societyFilter;
+        const data = await fetchAnalytics(effectiveVillage, effectiveSociety);
+        if (!cancelled) {
+          setAnalytics(data);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          showToast(err instanceof Error ? err.message : "Failed to load analytics");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingAnalytics(false);
+        }
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, isSocietyUser, showToast, societyFilter, user, view, villageFilter]);
 
   const handleLoginSuccess = (token: string, loggedInUser: VillageUser) => {
     setAuthSession(token, loggedInUser);
@@ -1030,6 +1085,7 @@ export function App() {
           ) : undefined
         }
       >
+        <ErrorBoundary key={view} scopeLabel="Workspace" onResetView={() => setView("records")}>
         {view === "analytics" ? (
           <AnalyticsView
             analytics={analytics}
@@ -1400,6 +1456,7 @@ export function App() {
             </div>
           </div>
         )}
+        </ErrorBoundary>
 
         {/* Global Floating Toast */}
         <div role="status" className="pointer-events-none fixed bottom-4 left-1/2 z-40 flex -translate-x-1/2 justify-center px-3">

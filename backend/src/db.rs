@@ -1,6 +1,8 @@
+use std::time::Duration;
+
 use mongodb::{
     bson::doc,
-    options::IndexOptions,
+    options::{ClientOptions, IndexOptions},
     Client, Collection, Database, IndexModel,
 };
 
@@ -21,7 +23,14 @@ pub struct Db {
 
 impl Db {
     pub async fn connect(uri: &str, db_name: &str) -> Result<Self, AppError> {
-        let client = Client::with_uri_str(uri).await?;
+        let mut opts = ClientOptions::parse(uri).await?;
+        opts.app_name = Some("aavin-membadu-backend".to_string());
+        opts.connect_timeout = Some(Duration::from_secs(10));
+        opts.server_selection_timeout = Some(Duration::from_secs(10));
+        opts.max_pool_size = Some(40);
+        opts.min_pool_size = Some(2);
+
+        let client = Client::with_options(opts)?;
         let database = client.database(db_name);
 
         // Verify connection early
@@ -111,10 +120,10 @@ impl Db {
             .await?;
 
         // Drop legacy unique index on village_id if it exists so multiple society/admin users can coexist.
-        if let Ok(existing_indexes) = users.list_index_names().await {
-            if existing_indexes.iter().any(|n| n == "village_id_1") {
-                let _ = users.drop_index("village_id_1").await;
-            }
+        if let Ok(existing_indexes) = users.list_index_names().await
+            && existing_indexes.iter().any(|n| n == "village_id_1")
+        {
+            let _ = users.drop_index("village_id_1").await;
         }
         users
             .create_index(IndexModel::builder().keys(doc! { "village_id": 1 }).build())

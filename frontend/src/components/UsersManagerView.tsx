@@ -41,8 +41,29 @@ export function UsersManagerView({
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    let cancelled = false;
+    const run = async () => {
+      try {
+        const data = await fetchUsers();
+        if (!cancelled) {
+          setUsers(data);
+          setError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load users");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
