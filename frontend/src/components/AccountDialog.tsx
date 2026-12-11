@@ -5,6 +5,12 @@ import { ShellDialog } from "@/components/shared/ObsidianPrimitives";
 import { changePassword } from "@/lib/api";
 import type { VillageUser } from "@/types/membadu";
 
+const ROLE_LABELS: Record<string, string> = {
+  admin: "Union Administrator",
+  village_user: "Village Coordinator",
+  society_user: "Milk Society Operator",
+};
+
 export function AccountDialog({
   open,
   onClose,
@@ -57,8 +63,8 @@ export function AccountDialog({
       onClose={onClose}
       isDark={isDark}
       maxWidth="max-w-md"
-      title="Village Society Account"
-      subtitle={`${user.village_name} (${user.society_code})`}
+      title="Account & Access Scope"
+      subtitle={`${ROLE_LABELS[user.role] ?? user.role} · ${user.society_code}`}
     >
       <div className="flex flex-col gap-5 p-5">
         <div className="flex items-center gap-3 rounded-lg border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 p-3">
@@ -68,11 +74,18 @@ export function AccountDialog({
           <div className="min-w-0">
             <div className="text-xs font-medium">{user.village_name} ({user.village_name_tamil})</div>
             <div className="mt-0.5 font-mono text-[11px] text-(--obsidian-dashboard-shell-text-muted)">
-              Login ID: {user.username} · {user.society_code}
+              Login ID: {user.username} · {ROLE_LABELS[user.role] ?? user.role}
             </div>
+            {user.society_name && (
+              <div className="mt-0.5 text-[11px] text-(--obsidian-dashboard-shell-text-muted)">
+                Society: {user.society_name} ({user.society_code})
+              </div>
+            )}
             <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-(--obsidian-dashboard-shell-success)">
               <ShieldCheck className="size-3" />
-              Isolated MongoDB Collection: records_{user.village_id}
+              {user.role === "admin"
+                ? "Cross-village & hierarchy access"
+                : `Isolated Collection: records_${user.village_id}`}
             </div>
           </div>
         </div>
@@ -80,7 +93,7 @@ export function AccountDialog({
         <form onSubmit={handleSubmit} className="flex flex-col gap-3">
           <div className="flex items-center gap-1.5 text-xs font-medium">
             <KeyRound className="size-3.5 text-(--obsidian-dashboard-shell-accent)" />
-            Change Village Password
+            Change Account Password (revokes older tokens)
           </div>
 
           <label className="flex flex-col gap-1 text-xs">

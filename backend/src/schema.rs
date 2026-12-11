@@ -7,10 +7,71 @@ pub struct VillageInfo {
     pub tamil_name: &'static str,
     pub society_code: &'static str,
     pub district: &'static str,
+    pub district_code: &'static str,
+    pub union_code: &'static str,
+    pub bmc_code: &'static str,
     pub default_username: &'static str,
     #[serde(skip_serializing)]
     pub default_password: &'static str,
 }
+
+#[derive(Debug, Clone)]
+pub struct DefaultBmcDef {
+    pub code: &'static str,
+    pub name: &'static str,
+    pub district_code: &'static str,
+    pub union_code: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct DefaultMilkSocietyDef {
+    pub society_id: &'static str,
+    pub code: &'static str,
+    pub name: &'static str,
+    pub tamil_name: &'static str,
+    pub village_id: &'static str,
+    pub bmc_code: &'static str,
+}
+
+pub const DEFAULT_DISTRICT_CODE: &str = "MDU";
+pub const DEFAULT_DISTRICT_NAME: &str = "Madurai";
+pub const DEFAULT_DISTRICT_TAMIL: &str = "மதுரை";
+
+pub const DEFAULT_UNION_CODE: &str = "MDMPU";
+pub const DEFAULT_UNION_NAME: &str = "Madurai District Co-operative Milk Producers' Union";
+
+pub const DEFAULT_BMCS: &[DefaultBmcDef] = &[
+    DefaultBmcDef {
+        code: "THM-BMC",
+        name: "Thirumanagalam Bulk Milk Cooler",
+        district_code: DEFAULT_DISTRICT_CODE,
+        union_code: DEFAULT_UNION_CODE,
+    },
+    DefaultBmcDef {
+        code: "MLR-BMC",
+        name: "Melur Bulk Milk Cooler",
+        district_code: DEFAULT_DISTRICT_CODE,
+        union_code: DEFAULT_UNION_CODE,
+    },
+    DefaultBmcDef {
+        code: "USL-BMC",
+        name: "Usilampatti Bulk Milk Cooler",
+        district_code: DEFAULT_DISTRICT_CODE,
+        union_code: DEFAULT_UNION_CODE,
+    },
+    DefaultBmcDef {
+        code: "CLP-BMC",
+        name: "Chelampatti Bulk Milk Cooler",
+        district_code: DEFAULT_DISTRICT_CODE,
+        union_code: DEFAULT_UNION_CODE,
+    },
+    DefaultBmcDef {
+        code: "VDP-BMC",
+        name: "Vadipati Bulk Milk Cooler",
+        district_code: DEFAULT_DISTRICT_CODE,
+        union_code: DEFAULT_UNION_CODE,
+    },
+];
 
 pub const VILLAGES: &[VillageInfo] = &[
     VillageInfo {
@@ -19,6 +80,9 @@ pub const VILLAGES: &[VillageInfo] = &[
         tamil_name: "திருமங்கலம்",
         society_code: "MD-THM-01",
         district: "Madurai",
+        district_code: DEFAULT_DISTRICT_CODE,
+        union_code: DEFAULT_UNION_CODE,
+        bmc_code: "THM-BMC",
         default_username: "thirumanagalam",
         default_password: "Aavin@Thm2026",
     },
@@ -28,6 +92,9 @@ pub const VILLAGES: &[VillageInfo] = &[
         tamil_name: "மேலூர்",
         society_code: "MD-MLR-02",
         district: "Madurai",
+        district_code: DEFAULT_DISTRICT_CODE,
+        union_code: DEFAULT_UNION_CODE,
+        bmc_code: "MLR-BMC",
         default_username: "melur",
         default_password: "Aavin@Mlr2026",
     },
@@ -37,6 +104,9 @@ pub const VILLAGES: &[VillageInfo] = &[
         tamil_name: "உசிலம்பட்டி",
         society_code: "MD-USL-03",
         district: "Madurai",
+        district_code: DEFAULT_DISTRICT_CODE,
+        union_code: DEFAULT_UNION_CODE,
+        bmc_code: "USL-BMC",
         default_username: "usilampatti",
         default_password: "Aavin@Usl2026",
     },
@@ -46,6 +116,9 @@ pub const VILLAGES: &[VillageInfo] = &[
         tamil_name: "செல்லம்பட்டி",
         society_code: "MD-CLP-04",
         district: "Madurai",
+        district_code: DEFAULT_DISTRICT_CODE,
+        union_code: DEFAULT_UNION_CODE,
+        bmc_code: "CLP-BMC",
         default_username: "chelampatti",
         default_password: "Aavin@Clp2026",
     },
@@ -55,10 +128,188 @@ pub const VILLAGES: &[VillageInfo] = &[
         tamil_name: "வாடிப்பட்டி",
         society_code: "MD-VDP-05",
         district: "Madurai",
+        district_code: DEFAULT_DISTRICT_CODE,
+        union_code: DEFAULT_UNION_CODE,
+        bmc_code: "VDP-BMC",
         default_username: "vadipati",
         default_password: "Aavin@Vdp2026",
     },
 ];
+
+pub const DEFAULT_MILK_SOCIETIES: &[DefaultMilkSocietyDef] = &[
+    // Thirumanagalam
+    DefaultMilkSocietyDef {
+        society_id: "thm-soc-01",
+        code: "THM-SOC-01",
+        name: "Thirumanagalam Main MPCS",
+        tamil_name: "திருமங்கலம் முதன்மை பால் சங்கம்",
+        village_id: "thirumanagalam",
+        bmc_code: "THM-BMC",
+    },
+    DefaultMilkSocietyDef {
+        society_id: "thm-soc-02",
+        code: "THM-SOC-02",
+        name: "Kappalur Milk Producers Society",
+        tamil_name: "கப்பலூர் பால் உற்பத்தியாளர் சங்கம்",
+        village_id: "thirumanagalam",
+        bmc_code: "THM-BMC",
+    },
+    DefaultMilkSocietyDef {
+        society_id: "thm-soc-03",
+        code: "THM-SOC-03",
+        name: "Sengapadai Milk Society",
+        tamil_name: "செங்கப்படை பால் சங்கம்",
+        village_id: "thirumanagalam",
+        bmc_code: "THM-BMC",
+    },
+    // Melur
+    DefaultMilkSocietyDef {
+        society_id: "mlr-soc-01",
+        code: "MLR-SOC-01",
+        name: "Melur Town MPCS",
+        tamil_name: "மேலூர் நகர பால் சங்கம்",
+        village_id: "melur",
+        bmc_code: "MLR-BMC",
+    },
+    DefaultMilkSocietyDef {
+        society_id: "mlr-soc-02",
+        code: "MLR-SOC-02",
+        name: "Keelavalavu Milk Society",
+        tamil_name: "கீழவளவு பால் சங்கம்",
+        village_id: "melur",
+        bmc_code: "MLR-BMC",
+    },
+    DefaultMilkSocietyDef {
+        society_id: "mlr-soc-03",
+        code: "MLR-SOC-03",
+        name: "Kottampatti MPCS",
+        tamil_name: "கொட்டாம்பட்டி பால் சங்கம்",
+        village_id: "melur",
+        bmc_code: "MLR-BMC",
+    },
+    // Usilampatti
+    DefaultMilkSocietyDef {
+        society_id: "usl-soc-01",
+        code: "USL-SOC-01",
+        name: "Usilampatti Central MPCS",
+        tamil_name: "உசிலம்பட்டி மைய பால் சங்கம்",
+        village_id: "usilampatti",
+        bmc_code: "USL-BMC",
+    },
+    DefaultMilkSocietyDef {
+        society_id: "usl-soc-02",
+        code: "USL-SOC-02",
+        name: "Vellamalai Milk Society",
+        tamil_name: "வெள்ளமலை பால் சங்கம்",
+        village_id: "usilampatti",
+        bmc_code: "USL-BMC",
+    },
+    DefaultMilkSocietyDef {
+        society_id: "usl-soc-03",
+        code: "USL-SOC-03",
+        name: "Seemanoothu MPCS",
+        tamil_name: "சீமானூத்து பால் சங்கம்",
+        village_id: "usilampatti",
+        bmc_code: "USL-BMC",
+    },
+    // Chelampatti
+    DefaultMilkSocietyDef {
+        society_id: "clp-soc-01",
+        code: "CLP-SOC-01",
+        name: "Chelampatti Main MPCS",
+        tamil_name: "செல்லம்பட்டி முதன்மை பால் சங்கம்",
+        village_id: "chelampatti",
+        bmc_code: "CLP-BMC",
+    },
+    DefaultMilkSocietyDef {
+        society_id: "clp-soc-02",
+        code: "CLP-SOC-02",
+        name: "Sindupatti Milk Society",
+        tamil_name: "சிந்துபட்டி பால் சங்கம்",
+        village_id: "chelampatti",
+        bmc_code: "CLP-BMC",
+    },
+    DefaultMilkSocietyDef {
+        society_id: "clp-soc-03",
+        code: "CLP-SOC-03",
+        name: "Valandur MPCS",
+        tamil_name: "வாலாந்தூர் பால் சங்கம்",
+        village_id: "chelampatti",
+        bmc_code: "CLP-BMC",
+    },
+    // Vadipati
+    DefaultMilkSocietyDef {
+        society_id: "vdp-soc-01",
+        code: "VDP-SOC-01",
+        name: "Vadipati Central MPCS",
+        tamil_name: "வாடிப்பட்டி மைய பால் சங்கம்",
+        village_id: "vadipati",
+        bmc_code: "VDP-BMC",
+    },
+    DefaultMilkSocietyDef {
+        society_id: "vdp-soc-02",
+        code: "VDP-SOC-02",
+        name: "Alanganallur Milk Society",
+        tamil_name: "அலங்காநல்லூர் பால் சங்கம்",
+        village_id: "vadipati",
+        bmc_code: "VDP-BMC",
+    },
+    DefaultMilkSocietyDef {
+        society_id: "vdp-soc-03",
+        code: "VDP-SOC-03",
+        name: "Sholavandan MPCS",
+        tamil_name: "சோழவந்தான் பால் சங்கம்",
+        village_id: "vadipati",
+        bmc_code: "VDP-BMC",
+    },
+];
+
+pub fn validate_slug_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+pub fn slugify_key(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+pub fn is_society_header(header: &str) -> bool {
+    let normalized = header
+        .trim()
+        .to_lowercase()
+        .replace(['\n', '\r', '_', '-', '–', '—', '(', ')', '/', ':'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    matches!(
+        normalized.as_str(),
+        "society"
+            | "milk society"
+            | "society name"
+            | "society code"
+            | "society id"
+            | "mpcs"
+            | "பால் சங்கம்"
+            | "சங்கம்"
+    )
+}
 
 pub fn find_village(id: &str) -> Option<&'static VillageInfo> {
     VILLAGES.iter().find(|v| v.id == id)

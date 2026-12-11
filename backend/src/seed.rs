@@ -7,8 +7,14 @@ use crate::{
     auth::hash_password,
     db::Db,
     error::AppError,
-    models::{MemberRecordDoc, ServiceEntry, VillageUserDoc, normalize_services},
-    schema::VILLAGES,
+    models::{
+        normalize_services, BmcDoc, CustomSchemeDoc, DistrictDoc, MemberRecordDoc, MilkSocietyDoc,
+        ServiceEntry, UnionDoc, VillageDoc, VillageUserDoc,
+    },
+    schema::{
+        DEFAULT_BMCS, DEFAULT_DISTRICT_CODE, DEFAULT_DISTRICT_NAME, DEFAULT_DISTRICT_TAMIL,
+        DEFAULT_MILK_SOCIETIES, DEFAULT_UNION_CODE, DEFAULT_UNION_NAME, VILLAGES,
+    },
 };
 
 struct SeedProducer {
@@ -758,8 +764,8 @@ fn village_producers(village_id: &str) -> Vec<SeedProducer> {
                 remarks: None,
             },
         ],
+        // Vadipati tail + additional society dummy records
         _ => vec![
-            // Vadipati
             SeedProducer {
                 name: "R. Sundararajan",
                 milk: 162.0,
@@ -932,12 +938,198 @@ fn village_producers(village_id: &str) -> Vec<SeedProducer> {
 }
 
 pub async fn run_seed(db: &Db) -> Result<(), AppError> {
-    let users = db.users_collection();
     let now = Utc::now();
+
+    // 1. Seed District -> Union -> BMCs -> Villages -> Milk Societies
+    let districts_col = db.districts_collection();
+    if districts_col
+        .find_one(doc! { "code": DEFAULT_DISTRICT_CODE })
+        .await?
+        .is_none()
+    {
+        districts_col
+            .insert_one(DistrictDoc {
+                id: ObjectId::new(),
+                code: DEFAULT_DISTRICT_CODE.to_string(),
+                name: DEFAULT_DISTRICT_NAME.to_string(),
+                tamil_name: DEFAULT_DISTRICT_TAMIL.to_string(),
+                created_by: "system".to_string(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+    }
+
+    let unions_col = db.unions_collection();
+    if unions_col
+        .find_one(doc! { "code": DEFAULT_UNION_CODE })
+        .await?
+        .is_none()
+    {
+        unions_col
+            .insert_one(UnionDoc {
+                id: ObjectId::new(),
+                code: DEFAULT_UNION_CODE.to_string(),
+                name: DEFAULT_UNION_NAME.to_string(),
+                district_codes: vec![DEFAULT_DISTRICT_CODE.to_string()],
+                created_by: "system".to_string(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+    }
+
+    let bmcs_col = db.bmcs_collection();
+    for bmc in DEFAULT_BMCS {
+        if bmcs_col
+            .find_one(doc! { "code": bmc.code })
+            .await?
+            .is_none()
+        {
+            bmcs_col
+                .insert_one(BmcDoc {
+                    id: ObjectId::new(),
+                    code: bmc.code.to_string(),
+                    name: bmc.name.to_string(),
+                    district_code: bmc.district_code.to_string(),
+                    union_code: bmc.union_code.to_string(),
+                    created_by: "system".to_string(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await?;
+        }
+    }
+
+    let villages_col = db.villages_collection();
+    for v in VILLAGES {
+        if villages_col
+            .find_one(doc! { "id": v.id })
+            .await?
+            .is_none()
+        {
+            villages_col
+                .insert_one(VillageDoc {
+                    id_oid: ObjectId::new(),
+                    id: v.id.to_string(),
+                    name: v.name.to_string(),
+                    tamil_name: v.tamil_name.to_string(),
+                    society_code: v.society_code.to_string(),
+                    district: v.district.to_string(),
+                    district_code: v.district_code.to_string(),
+                    union_code: v.union_code.to_string(),
+                    bmc_code: v.bmc_code.to_string(),
+                    default_username: v.default_username.to_string(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await?;
+        }
+    }
+
+    let societies_col = db.milk_societies_collection();
+    for soc in DEFAULT_MILK_SOCIETIES {
+        if societies_col
+            .find_one(doc! { "society_id": soc.society_id })
+            .await?
+            .is_none()
+        {
+            let v_name = VILLAGES
+                .iter()
+                .find(|v| v.id == soc.village_id)
+                .map(|v| v.name)
+                .unwrap_or(soc.village_id);
+            societies_col
+                .insert_one(MilkSocietyDoc {
+                    id: ObjectId::new(),
+                    society_id: soc.society_id.to_string(),
+                    code: soc.code.to_string(),
+                    name: soc.name.to_string(),
+                    tamil_name: soc.tamil_name.to_string(),
+                    village_id: soc.village_id.to_string(),
+                    village_name: v_name.to_string(),
+                    bmc_code: soc.bmc_code.to_string(),
+                    union_code: DEFAULT_UNION_CODE.to_string(),
+                    district_code: DEFAULT_DISTRICT_CODE.to_string(),
+                    active: true,
+                    created_by: "system".to_string(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await?;
+        }
+    }
+
+    // 2. Seed sample dynamic custom schemes if empty
+    let schemes_col = db.custom_schemes_collection();
+    if schemes_col.count_documents(doc! {}).await? == 0 {
+        let initial_schemes = vec![
+            CustomSchemeDoc {
+                id: ObjectId::new(),
+                key: "custom_calf_nutrition".to_string(),
+                code: "CS-31".to_string(),
+                label: "Special Calf Nutrition Grant".to_string(),
+                tamil_label: "சிறப்பு கன்று ஊட்டச்சத்து திட்டம்".to_string(),
+                category: "Feed & Fodder".to_string(),
+                description: "Supplemental mineral and starter feed kit for crossbred calves".to_string(),
+                effective_from: "2026-04-01".to_string(),
+                active: true,
+                created_by: "admin".to_string(),
+                created_at: now,
+                updated_at: now,
+            },
+            CustomSchemeDoc {
+                id: ObjectId::new(),
+                key: "custom_solar_chaff".to_string(),
+                code: "CS-32".to_string(),
+                label: "Solar Chaff & Shed Support".to_string(),
+                tamil_label: "சூரிய ஒளி தீவன வெட்டி உதவி".to_string(),
+                category: "Infrastructure & Equipment".to_string(),
+                description: "Subsidized solar-assisted dairy shed lighting and chaff equipment".to_string(),
+                effective_from: "2026-06-01".to_string(),
+                active: true,
+                created_by: "admin".to_string(),
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+        schemes_col.insert_many(initial_schemes).await?;
+    }
+
+    // 3. Seed Admin account + 5 Village accounts
+    let users = db.users_collection();
+    if users.find_one(doc! { "username": "admin" }).await?.is_none() {
+        let admin_pass = std::env::var("ADMIN_DEFAULT_PASSWORD")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or_else(|| "Aavin@Admin2026".to_string());
+        let password_hash = hash_password(&admin_pass)?;
+        users
+            .insert_one(VillageUserDoc {
+                id: ObjectId::new(),
+                username: "admin".to_string(),
+                password_hash,
+                role: "admin".to_string(),
+                village_id: "all".to_string(),
+                village_name: "Madurai Union (All Villages)".to_string(),
+                village_name_tamil: "மதுரை பால் உற்பத்தியாளர் ஒன்றியம்".to_string(),
+                society_code: DEFAULT_UNION_CODE.to_string(),
+                society_id: None,
+                society_name: None,
+                district_code: Some(DEFAULT_DISTRICT_CODE.to_string()),
+                union_code: Some(DEFAULT_UNION_CODE.to_string()),
+                active: true,
+                token_version: 0,
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+        tracing::info!("Seeded union administrator account (username: admin)");
+    }
 
     for village in VILLAGES {
         let existing = users
-            .find_one(doc! { "village_id": village.id })
+            .find_one(doc! { "username": village.default_username })
             .await?;
 
         if existing.is_none() {
@@ -946,10 +1138,17 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
                 id: ObjectId::new(),
                 username: village.default_username.to_string(),
                 password_hash,
+                role: "village_user".to_string(),
                 village_id: village.id.to_string(),
                 village_name: village.name.to_string(),
                 village_name_tamil: village.tamil_name.to_string(),
                 society_code: village.society_code.to_string(),
+                society_id: None,
+                society_name: None,
+                district_code: Some(village.district_code.to_string()),
+                union_code: Some(village.union_code.to_string()),
+                active: true,
+                token_version: 0,
                 created_at: now,
                 updated_at: now,
             };
@@ -961,6 +1160,11 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
             );
         }
 
+        let village_socs: Vec<&crate::schema::DefaultMilkSocietyDef> = DEFAULT_MILK_SOCIETIES
+            .iter()
+            .filter(|s| s.village_id == village.id)
+            .collect();
+
         let records_col = db.records_collection(village.id);
         let count = records_col.count_documents(doc! {}).await?;
         if count == 0 {
@@ -970,6 +1174,7 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
                 .into_iter()
                 .enumerate()
                 .map(|(idx, p)| {
+                    let soc = village_socs[idx % village_socs.len()];
                     let mut svc_map = BTreeMap::new();
                     for (k, detail) in p.services {
                         svc_map.insert(
@@ -980,11 +1185,23 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
                             },
                         );
                     }
+                    if idx % 3 == 0 {
+                        svc_map.insert(
+                            "custom_calf_nutrition".to_string(),
+                            ServiceEntry {
+                                received: true,
+                                detail: Some("Calf Kit Issued".to_string()),
+                            },
+                        );
+                    }
                     let sl = (idx + 1) as i64;
                     let ts = now - Duration::days((15 - idx) as i64);
                     MemberRecordDoc {
                         id: ObjectId::new(),
                         village_id: village.id.to_string(),
+                        society_id: soc.society_id.to_string(),
+                        society_name: soc.name.to_string(),
+                        society_code: soc.code.to_string(),
                         sl_no: sl,
                         member_number: format!("{prefix}-{:04}", 1001 + idx),
                         member_name: p.name.to_string(),
@@ -1006,8 +1223,31 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
             tracing::info!(
                 village = village.name,
                 count = inserted_len,
-                "Seeded initial village member records"
+                "Seeded initial village member records across milk societies"
             );
+        } else {
+            // Backfill legacy records missing society_id across the village's societies
+            use futures_util::TryStreamExt;
+            let mut cursor = records_col
+                .find(doc! { "$or": [{ "society_id": { "$exists": false } }, { "society_id": "" }] })
+                .await?;
+            let mut idx = 0_usize;
+            while let Some(existing_doc) = cursor.try_next().await? {
+                let soc = village_socs[idx % village_socs.len()];
+                records_col
+                    .update_one(
+                        doc! { "_id": existing_doc.id },
+                        doc! {
+                            "$set": {
+                                "society_id": soc.society_id,
+                                "society_name": soc.name,
+                                "society_code": soc.code,
+                            }
+                        },
+                    )
+                    .await?;
+                idx += 1;
+            }
         }
     }
 

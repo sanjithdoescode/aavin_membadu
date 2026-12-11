@@ -1,10 +1,69 @@
+export type DistrictInfo = {
+  id?: string;
+  code: string;
+  name: string;
+  tamil_name: string;
+};
+
+export type UnionInfo = {
+  id?: string;
+  code: string;
+  name: string;
+  district_codes: string[];
+};
+
+export type BmcInfo = {
+  id?: string;
+  code: string;
+  name: string;
+  district_code: string;
+  union_code: string;
+};
+
 export type VillageInfo = {
   id: string;
   name: string;
   tamil_name: string;
   society_code: string;
   district: string;
+  district_code: string;
+  union_code: string;
+  bmc_code: string;
   default_username: string;
+};
+
+export type MilkSocietyInfo = {
+  id?: string;
+  society_id: string;
+  code: string;
+  name: string;
+  tamil_name: string;
+  village_id: string;
+  village_name: string;
+  bmc_code: string;
+  union_code: string;
+  district_code: string;
+  active: boolean;
+  members_count?: number;
+  total_milk_liters?: number;
+  in_milk_animals?: number;
+  dry_animals?: number;
+  services_availed?: number;
+};
+
+export type CustomScheme = {
+  id: string;
+  key: string;
+  code: string;
+  label: string;
+  tamil_label: string;
+  category: string;
+  description: string;
+  effective_from: string;
+  active: boolean;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
 };
 
 export type ColumnMeta = {
@@ -18,18 +77,32 @@ export type ColumnMeta = {
 };
 
 export type SchemaResponse = {
+  districts: DistrictInfo[];
+  unions: UnionInfo[];
+  bmcs: BmcInfo[];
   villages: VillageInfo[];
+  milk_societies: MilkSocietyInfo[];
   core_columns: ColumnMeta[];
   service_columns: ColumnMeta[];
+  custom_schemes: CustomScheme[];
 };
+
+export type UserRole = "admin" | "village_user" | "society_user";
 
 export type VillageUser = {
   id: string;
   username: string;
+  role: UserRole;
   village_id: string;
   village_name: string;
   village_name_tamil: string;
   society_code: string;
+  society_id?: string | null;
+  society_name?: string | null;
+  district_code?: string | null;
+  union_code?: string | null;
+  active: boolean;
+  created_at?: string;
 };
 
 export type ServiceEntry = {
@@ -40,6 +113,9 @@ export type ServiceEntry = {
 export type MemberRecord = {
   id: string;
   village_id: string;
+  society_id: string;
+  society_name: string;
+  society_code: string;
   sl_no: number;
   member_number: string;
   member_name: string;
@@ -56,6 +132,20 @@ export type MemberRecord = {
   updated_at: string;
 };
 
+export type SocietySummaryItem = {
+  society_id: string;
+  code: string;
+  name: string;
+  tamil_name: string;
+  village_id: string;
+  village_name: string;
+  records: number;
+  total_milk_liters: number;
+  in_milk: number;
+  dry: number;
+  services_availed: number;
+};
+
 export type RecordsSummary = {
   total_records: number;
   total_milk_liters: number;
@@ -64,11 +154,22 @@ export type RecordsSummary = {
   total_services_availed: number;
   next_sl_no: number;
   source_sheets: string[];
+  societies: SocietySummaryItem[];
+};
+
+export type PaginationMeta = {
+  page: number;
+  limit: number;
+  total_items: number;
+  total_pages: number;
+  has_prev: boolean;
+  has_next: boolean;
 };
 
 export type RecordsListResponse = {
   records: MemberRecord[];
   summary: RecordsSummary;
+  pagination: PaginationMeta;
 };
 
 export type UpsertMemberPayload = {
@@ -78,6 +179,8 @@ export type UpsertMemberPayload = {
   milk_quantity_liters: number;
   milch_animals_in_milk: number;
   milch_animals_dry: number;
+  village_id?: string;
+  society_id?: string;
   services: Record<string, ServiceEntry>;
   source_sheet?: string;
   remarks?: string | null;
@@ -89,6 +192,7 @@ export type ServiceAdoptionStat = {
   label: string;
   tamil_label: string;
   category: string;
+  is_custom: boolean;
   count: number;
   percentage: number;
 };
@@ -118,6 +222,9 @@ export type ProducerStat = {
   sl_no: number;
   member_number: string;
   member_name: string;
+  village_id: string;
+  society_id: string;
+  society_name: string;
   milk_quantity_liters: number;
   milch_animals_in_milk: number;
   milch_animals_dry: number;
@@ -128,6 +235,31 @@ export type SourceSheetStat = {
   sheet_name: string;
   records: number;
   total_milk: number;
+};
+
+export type SocietyBreakdownStat = {
+  society_id: string;
+  code: string;
+  name: string;
+  tamil_name: string;
+  village_id: string;
+  village_name: string;
+  members: number;
+  total_milk: number;
+  in_milk: number;
+  dry: number;
+  services_count: number;
+};
+
+export type VillageBreakdownStat = {
+  village_id: string;
+  village_name: string;
+  societies: number;
+  members: number;
+  total_milk: number;
+  in_milk: number;
+  dry: number;
+  services_count: number;
 };
 
 export type VillageAnalytics = {
@@ -150,11 +282,59 @@ export type VillageAnalytics = {
   herd_buckets: HerdBucketStat[];
   top_producers: ProducerStat[];
   source_sheets: SourceSheetStat[];
+  society_breakdown: SocietyBreakdownStat[];
+  village_breakdown: VillageBreakdownStat[];
+};
+
+export type OrgHierarchyResponse = {
+  districts: {
+    id: string;
+    code: string;
+    name: string;
+    tamil_name: string;
+    unions_count: number;
+    bmcs_count: number;
+    villages_count: number;
+    societies_count: number;
+  }[];
+  unions: {
+    id: string;
+    code: string;
+    name: string;
+    district_codes: string[];
+    bmcs_count: number;
+    societies_count: number;
+  }[];
+  bmcs: {
+    id: string;
+    code: string;
+    name: string;
+    district_code: string;
+    union_code: string;
+    villages_count: number;
+    societies_count: number;
+  }[];
+  villages: {
+    id: string;
+    name: string;
+    tamil_name: string;
+    society_code: string;
+    district: string;
+    district_code: string;
+    union_code: string;
+    bmc_code: string;
+    societies_count: number;
+    members_count: number;
+    total_milk_liters: number;
+  }[];
+  milk_societies: MilkSocietyInfo[];
 };
 
 export type ImportRowCandidate = {
   row_number: number;
   sheet_name: string;
+  society_id?: string | null;
+  society_name?: string | null;
   sl_no: number;
   member_number: string;
   member_name: string;

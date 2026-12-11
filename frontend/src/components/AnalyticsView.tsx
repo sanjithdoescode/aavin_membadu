@@ -1,4 +1,4 @@
-import { Award, Droplets, FileSpreadsheet, Layers, Milk, TrendingUp, Users } from "lucide-react";
+import { Award, Building2, Droplets, FileSpreadsheet, Layers, MapPin, Milk, TrendingUp, Users } from "lucide-react";
 import { useMemo, useState } from "react";
 import { DashboardButton } from "@/components/block/dashboard-shell";
 import { cn } from "@/lib/utils";
@@ -10,12 +10,14 @@ export function AnalyticsView({
   analytics,
   loading,
   onFilterByService,
+  onSelectSociety,
   onInspectRecord,
   onGoToRecords,
 }: {
   analytics: VillageAnalytics | null;
   loading: boolean;
   onFilterByService: (serviceKey: string) => void;
+  onSelectSociety?: (villageId: string, societyId: string) => void;
   onInspectRecord: (recordId: string) => void;
   onGoToRecords: () => void;
 }) {
@@ -43,7 +45,7 @@ export function AnalyticsView({
   if (loading && !analytics) {
     return (
       <div className="flex flex-1 items-center justify-center p-12 text-xs text-(--obsidian-dashboard-shell-text-subtle)">
-        Computing village analytics from MongoDB...
+        Computing analytics from MongoDB...
       </div>
     );
   }
@@ -53,7 +55,7 @@ export function AnalyticsView({
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-12 text-center">
         <p className="text-sm font-medium">No records available to visualize yet</p>
         <p className="text-xs text-(--obsidian-dashboard-shell-text-subtle)">
-          Add records through the form or import Excel sheets to populate village visualizations.
+          Add records through the form or import Excel sheets to populate visualizations.
         </p>
         <DashboardButton variant="primary" size="sm" onClick={onGoToRecords}>
           Go to Records
@@ -65,8 +67,8 @@ export function AnalyticsView({
   const maxBucketMembers = Math.max(1, ...analytics.milk_distribution.map((b) => b.members));
   const maxHerdAvg = Math.max(1, ...analytics.herd_buckets.map((b) => b.avg_milk_liters));
   const maxProducerMilk = Math.max(1, ...analytics.top_producers.map((p) => p.milk_quantity_liters));
+  const maxSocietyMilk = Math.max(1, ...analytics.society_breakdown.map((s) => s.total_milk));
 
-  // Donut SVG geometry for In Milk vs Dry
   const radius = 44;
   const circumference = 2 * Math.PI * radius;
   const inMilkRatio = analytics.total_animals > 0 ? analytics.total_in_milk / analytics.total_animals : 0;
@@ -75,13 +77,13 @@ export function AnalyticsView({
 
   return (
     <div className="flex flex-col gap-5 p-4 sm:p-6">
-      {/* KPI Strip matching ObsidianUI gap-px divider grid */}
+      {/* KPI Strip */}
       <div className="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-border) sm:grid-cols-2 xl:grid-cols-4">
         <KpiCard
           icon={<Users className="size-4 text-[#278ecd]" />}
-          label="Total Village Members"
+          label="Total Members"
           value={String(analytics.total_members)}
-          sub={`${analytics.source_sheets.length} consolidated source sheets`}
+          sub={`${analytics.society_breakdown.length} Milk Societies · ${analytics.source_sheets.length} sheets`}
         />
         <KpiCard
           icon={<Droplets className="size-4 text-[#278ecd]" />}
@@ -97,15 +99,85 @@ export function AnalyticsView({
         />
         <KpiCard
           icon={<Layers className="size-4 text-(--obsidian-dashboard-shell-accent)" />}
-          label="Service Allocations (Cols 7–30)"
+          label="Service & Scheme Allocations"
           value={String(analytics.total_service_allocations)}
           sub={`Avg ${analytics.avg_services_per_member} services / member`}
         />
       </div>
 
+      {/* Multi-Village Union Roll-Up (shown for Union Admin when >1 village) */}
+      {analytics.village_breakdown.length > 1 && (
+        <section className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border)">
+          <div className="flex items-center justify-between border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-3">
+            <div>
+              <h3 className="text-xs font-medium">Village Block Roll-Up (Madurai Union)</h3>
+              <p className="mt-0.5 text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
+                Cross-village milk societies, producer counts, and procurement totals
+              </p>
+            </div>
+            <MapPin className="size-4 text-[#278ecd]" />
+          </div>
+          <div className="grid grid-cols-1 gap-px bg-(--obsidian-dashboard-shell-border) sm:grid-cols-2 lg:grid-cols-5">
+            {analytics.village_breakdown.map((vb) => (
+              <div key={vb.village_id} className="bg-(--obsidian-dashboard-shell-background) p-4">
+                <div className="text-xs font-semibold">{vb.village_name}</div>
+                <div className="mt-1 text-lg font-medium tabular-nums">{numFmt.format(vb.total_milk)} L</div>
+                <div className="mt-1 text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
+                  {vb.societies} societies · {vb.members} members · {vb.services_count} svcs
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Milk Society Breakdown */}
+      {analytics.society_breakdown.length > 0 && (
+        <section className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border)">
+          <div className="flex items-center justify-between border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-3">
+            <div>
+              <h3 className="text-xs font-medium">Milk Society Performance Breakdown</h3>
+              <p className="mt-0.5 text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
+                Click any Milk Society to view its member register
+              </p>
+            </div>
+            <Building2 className="size-4 text-[#278ecd]" />
+          </div>
+          <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 lg:grid-cols-3">
+            {analytics.society_breakdown.map((soc) => {
+              const barPct = Math.round((soc.total_milk / maxSocietyMilk) * 100);
+              return (
+                <button
+                  key={soc.society_id}
+                  type="button"
+                  onClick={() => onSelectSociety?.(soc.village_id, soc.society_id)}
+                  className="flex cursor-pointer flex-col gap-2 rounded-lg border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-control) p-3 text-left transition-colors hover:border-[#278ecd] hover:bg-(--obsidian-dashboard-shell-hover)"
+                >
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="truncate text-xs font-medium">
+                      <span className="mr-1.5 font-mono text-[10px] text-[#278ecd]">{soc.code}</span>
+                      {soc.name}
+                    </span>
+                    <span className="shrink-0 font-mono text-xs font-semibold tabular-nums">{numFmt.format(soc.total_milk)} L</span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-(--obsidian-dashboard-shell-muted)">
+                    <div className="h-full rounded-full bg-[#278ecd]" style={{ width: `${Math.max(soc.members > 0 ? 6 : 0, barPct)}%` }} />
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] text-(--obsidian-dashboard-shell-text-subtle)">
+                    <span>{soc.village_name}</span>
+                    <span className="tabular-nums">
+                      {soc.members} members · {soc.in_milk}/{soc.dry} IM/D · {soc.services_count} svcs
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Row 2: Milk Yield Distribution + Herd Composition Donut & Productivity */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Milk Yield Distribution Histogram */}
         <section className="flex flex-col overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border) lg:col-span-6">
           <div className="flex items-center justify-between border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-3">
             <div>
@@ -154,7 +226,6 @@ export function AnalyticsView({
           </div>
         </section>
 
-        {/* Herd Composition Donut + Productivity by Herd Size */}
         <section className="flex flex-col overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border) lg:col-span-6">
           <div className="flex items-center justify-between border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-3">
             <div>
@@ -166,10 +237,14 @@ export function AnalyticsView({
           </div>
 
           <div className="grid flex-1 grid-cols-1 gap-4 p-4 sm:grid-cols-12">
-            {/* SVG Donut */}
             <div className="flex flex-col items-center justify-center gap-3 sm:col-span-5 sm:border-r sm:border-(--obsidian-dashboard-shell-border) sm:pr-4">
               <div className="relative flex size-32 items-center justify-center">
-                <svg viewBox="0 0 112 112" className="size-full -rotate-90">
+                <svg
+                  viewBox="0 0 112 112"
+                  className="size-full -rotate-90"
+                  role="img"
+                  aria-label={`Lactating ratio ${analytics.lactating_ratio_pct}% in milk`}
+                >
                   <circle
                     cx="56"
                     cy="56"
@@ -222,7 +297,6 @@ export function AnalyticsView({
               </div>
             </div>
 
-            {/* Herd Size vs Avg Milk */}
             <div className="flex flex-col justify-center gap-3 sm:col-span-7">
               <span className="text-[11px] font-medium uppercase tracking-[1px] text-(--obsidian-dashboard-shell-text-subtle)">
                 Avg Milk by Herd Size
@@ -265,11 +339,13 @@ export function AnalyticsView({
         </section>
       </div>
 
-      {/* Row 3: All 24 Services Adoption Ranking (Cols 7–30) */}
+      {/* Row 3: Services & Schemes Adoption */}
       <section className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border)">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-3">
           <div>
-            <h3 className="text-xs font-medium">All 24 Services Adoption (Columns 7–30)</h3>
+            <h3 className="text-xs font-medium">
+              All Services &amp; Dynamic Schemes Adoption ({analytics.service_adoption.length} parameters)
+            </h3>
             <p className="mt-0.5 text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
               Click any service bar to jump directly to members who received that service.
             </p>
@@ -287,12 +363,11 @@ export function AnalyticsView({
               size="sm"
               onClick={() => setServiceSort("column")}
             >
-              Column Order (7–30)
+              Column Order
             </DashboardButton>
           </div>
         </div>
 
-        {/* Category pills */}
         <div className="flex flex-wrap items-center gap-1 border-b border-(--obsidian-dashboard-shell-border) px-4 py-2">
           {categories.map((cat) => (
             <button
@@ -324,7 +399,7 @@ export function AnalyticsView({
                 <div className="flex items-baseline justify-between gap-2 text-xs">
                   <span className="min-w-0 truncate font-medium">
                     <span className="mr-1.5 font-mono text-[10px] text-(--obsidian-dashboard-shell-text-subtle)">
-                      #{svc.column_no}
+                      {svc.is_custom ? "DYN" : `#${svc.column_no}`}
                     </span>
                     {svc.label}
                   </span>
@@ -344,15 +419,14 @@ export function AnalyticsView({
         </div>
       </section>
 
-      {/* Row 4: Top Producers + Service Categories + Source Sheets */}
+      {/* Row 4: Top Producers + Category Penetration + Source Sheets */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Top Milk Producers Leaderboard */}
         <section className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border) lg:col-span-7">
           <div className="flex items-center justify-between border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-3">
             <div>
               <h3 className="text-xs font-medium">Top Milk Producers Leaderboard</h3>
               <p className="mt-0.5 text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
-                Click any producer to view all 30 columns in detail
+                Click any producer to view all parameters in detail
               </p>
             </div>
             <Award className="size-4 text-[#d97706]" />
@@ -376,7 +450,7 @@ export function AnalyticsView({
                       <span className="truncate font-medium">
                         {p.member_name}{" "}
                         <span className="font-mono text-[11px] font-normal text-(--obsidian-dashboard-shell-text-subtle)">
-                          ({p.member_number})
+                          ({p.member_number} · {p.society_name || p.village_id})
                         </span>
                       </span>
                       <span className="shrink-0 font-medium tabular-nums">{numFmt.format(p.milk_quantity_liters)} L</span>
@@ -396,7 +470,6 @@ export function AnalyticsView({
           </div>
         </section>
 
-        {/* Right Stack: Category Coverage + Consolidated Excel Sheets */}
         <div className="flex flex-col gap-5 lg:col-span-5">
           <section className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border)">
             <div className="border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-3">

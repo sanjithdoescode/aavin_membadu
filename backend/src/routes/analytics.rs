@@ -1,25 +1,36 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use axum::{extract::State, Json};
+use axum::{
+    extract::{Query, State},
+    Json,
+};
 use futures_util::TryStreamExt;
 use mongodb::bson::doc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::AuthUser,
     error::AppError,
-    models::MemberRecordDto,
+    models::{CustomSchemeDoc, MemberRecordDto, MilkSocietyDoc},
+    routes::records::{load_all_village_ids, load_custom_schemes},
     schema::SERVICE_COLUMNS,
     AppState,
 };
 
+#[derive(Debug, Deserialize)]
+pub struct AnalyticsQuery {
+    pub village_id: Option<String>,
+    pub society_id: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct ServiceAdoptionStat {
     pub column_no: u8,
-    pub key: &'static str,
-    pub label: &'static str,
-    pub tamil_label: &'static str,
-    pub category: &'static str,
+    pub key: String,
+    pub label: String,
+    pub tamil_label: String,
+    pub category: String,
+    pub is_custom: bool,
     pub count: usize,
     pub percentage: f64,
 }
@@ -53,6 +64,9 @@ pub struct ProducerStat {
     pub sl_no: i64,
     pub member_number: String,
     pub member_name: String,
+    pub village_id: String,
+    pub society_id: String,
+    pub society_name: String,
     pub milk_quantity_liters: f64,
     pub milch_animals_in_milk: u32,
     pub milch_animals_dry: u32,
@@ -64,6 +78,33 @@ pub struct SourceSheetStat {
     pub sheet_name: String,
     pub records: usize,
     pub total_milk: f64,
+}
+
+#[derive(Serialize)]
+pub struct SocietyBreakdownStat {
+    pub society_id: String,
+    pub code: String,
+    pub name: String,
+    pub tamil_name: String,
+    pub village_id: String,
+    pub village_name: String,
+    pub members: usize,
+    pub total_milk: f64,
+    pub in_milk: u64,
+    pub dry: u64,
+    pub services_count: usize,
+}
+
+#[derive(Serialize)]
+pub struct VillageBreakdownStat {
+    pub village_id: String,
+    pub village_name: String,
+    pub societies: usize,
+    pub members: usize,
+    pub total_milk: f64,
+    pub in_milk: u64,
+    pub dry: u64,
+    pub services_count: usize,
 }
 
 #[derive(Serialize)]
@@ -87,6 +128,8 @@ pub struct VillageAnalyticsResponse {
     pub herd_buckets: Vec<HerdBucketStat>,
     pub top_producers: Vec<ProducerStat>,
     pub source_sheets: Vec<SourceSheetStat>,
+    pub society_breakdown: Vec<SocietyBreakdownStat>,
+    pub village_breakdown: Vec<VillageBreakdownStat>,
 }
 
 fn round1(v: f64) -> f64 {
@@ -100,12 +143,45 @@ fn round2(v: f64) -> f64 {
 pub async fn get_analytics(
     auth: AuthUser,
     State(state): State<Arc<AppState>>,
+    Query(query): Query<AnalyticsQuery>,
 ) -> Result<Json<VillageAnalyticsResponse>, AppError> {
-    let col = state.db.records_collection(&auth.village_id);
-    let mut cursor = col.find(doc! {}).await?;
+    let all_village_ids = load_all_village_ids(&state).await?;
+    let scoped_villages =
+        auth.resolve_scope_villages(query.village_id.as_deref(), &all_village_ids)?;
+    let society_filter = auth.resolve_society_filter(query.society_id.as_deref())?;
+    let custom_schemes: Vec<CustomSchemeDoc> = load_custom_schemes(&state)
+        .await?
+        .into_iter()
+        .filter(|c| c.active)
+        .collect();
+
+    let mut soc_cur = state.db.milk_societies_collection().find(doc! {}).await?;
+    let mut societies: Vec<MilkSocietyDoc> = Vec::new();
+    while let Some(s) = soc_cur.try_next().await? {
+        if scoped_villages.contains(&s.village_id) {
+            if let Some(sf) = society_filter {
+                if s.society_id == sf {
+                    societies.push(s);
+                }
+            } else {
+                societies.push(s);
+            }
+        }
+    }
+
     let mut records = Vec::new();
-    while let Some(doc) = cursor.try_next().await? {
-        records.push(MemberRecordDto::from(doc));
+    for vid in &scoped_villages {
+        let col = state.db.records_collection(vid);
+        let mut cursor = col.find(doc! {}).await?;
+        while let Some(doc) = cursor.try_next().await? {
+            let dto = MemberRecordDto::from_doc(doc, &custom_schemes);
+            if let Some(sf) = society_filter {
+                if dto.society_id != sf {
+                    continue;
+                }
+            }
+            records.push(dto);
+        }
     }
 
     let total_members = records.len();
@@ -130,8 +206,8 @@ pub async fn get_analytics(
     };
 
     let mut total_service_allocations = 0_usize;
-    let mut service_adoption = Vec::with_capacity(SERVICE_COLUMNS.len());
-    let mut cat_map: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    let mut service_adoption = Vec::with_capacity(SERVICE_COLUMNS.len() + custom_schemes.len());
+    let mut cat_map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
 
     for svc in SERVICE_COLUMNS {
         let count = records
@@ -146,15 +222,43 @@ pub async fn get_analytics(
         };
         service_adoption.push(ServiceAdoptionStat {
             column_no: svc.column_no,
-            key: svc.key,
-            label: svc.label,
-            tamil_label: svc.tamil_label,
-            category: svc.category,
+            key: svc.key.to_string(),
+            label: svc.label.to_string(),
+            tamil_label: svc.tamil_label.to_string(),
+            category: svc.category.to_string(),
+            is_custom: false,
             count,
             percentage: round1(percentage),
         });
 
-        let entry = cat_map.entry(svc.category).or_insert((0, 0));
+        let entry = cat_map.entry(svc.category.to_string()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += count;
+    }
+
+    for (idx, cs) in custom_schemes.iter().enumerate() {
+        let count = records
+            .iter()
+            .filter(|r| r.services.get(&cs.key).is_some_and(|e| e.received))
+            .count();
+        total_service_allocations += count;
+        let percentage = if total_members > 0 {
+            (count as f64 / total_members as f64) * 100.0
+        } else {
+            0.0
+        };
+        service_adoption.push(ServiceAdoptionStat {
+            column_no: (31 + idx) as u8,
+            key: cs.key.clone(),
+            label: cs.label.clone(),
+            tamil_label: cs.tamil_label.clone(),
+            category: cs.category.clone(),
+            is_custom: true,
+            count,
+            percentage: round1(percentage),
+        });
+
+        let entry = cat_map.entry(cs.category.clone()).or_insert((0, 0));
         entry.0 += 1;
         entry.1 += count;
     }
@@ -169,7 +273,7 @@ pub async fn get_analytics(
                 0.0
             };
             CategoryBreakdownStat {
-                category: cat.to_string(),
+                category: cat,
                 service_count: svc_cnt,
                 total_allocations: allocs,
                 coverage_pct: round1(coverage_pct),
@@ -201,7 +305,7 @@ pub async fn get_analytics(
         .collect();
 
     let herd_ranges: [(&str, u32, u32); 4] = [
-        ("1–2 Animals", 0, 2),
+        ("0–2 Animals", 0, 2),
         ("3–4 Animals", 3, 4),
         ("5–6 Animals", 5, 6),
         ("7+ Animals", 7, u32::MAX),
@@ -243,6 +347,9 @@ pub async fn get_analytics(
             sl_no: r.sl_no,
             member_number: r.member_number,
             member_name: r.member_name,
+            village_id: r.village_id,
+            society_id: r.society_id,
+            society_name: r.society_name,
             milk_quantity_liters: r.milk_quantity_liters,
             milch_animals_in_milk: r.milch_animals_in_milk,
             milch_animals_dry: r.milch_animals_dry,
@@ -265,16 +372,94 @@ pub async fn get_analytics(
         })
         .collect();
 
+    // Society Breakdown
+    let mut soc_stats: BTreeMap<String, (usize, f64, u64, u64, usize)> = BTreeMap::new();
+    for r in &records {
+        let e = soc_stats
+            .entry(r.society_id.clone())
+            .or_insert((0, 0.0, 0, 0, 0));
+        e.0 += 1;
+        e.1 += r.milk_quantity_liters;
+        e.2 += r.milch_animals_in_milk as u64;
+        e.3 += r.milch_animals_dry as u64;
+        e.4 += r.services_count;
+    }
+    let society_breakdown: Vec<SocietyBreakdownStat> = societies
+        .iter()
+        .map(|s| {
+            let (cnt, milk, im, dry, svcs) = soc_stats
+                .get(&s.society_id)
+                .copied()
+                .unwrap_or((0, 0.0, 0, 0, 0));
+            SocietyBreakdownStat {
+                society_id: s.society_id.clone(),
+                code: s.code.clone(),
+                name: s.name.clone(),
+                tamil_name: s.tamil_name.clone(),
+                village_id: s.village_id.clone(),
+                village_name: s.village_name.clone(),
+                members: cnt,
+                total_milk: round2(milk),
+                in_milk: im,
+                dry,
+                services_count: svcs,
+            }
+        })
+        .collect();
+
+    // Village Breakdown
+    let mut v_cur = state.db.villages_collection().find(doc! {}).await?;
+    let mut v_names: BTreeMap<String, String> = BTreeMap::new();
+    while let Some(v) = v_cur.try_next().await? {
+        v_names.insert(v.id, v.name);
+    }
+    let village_breakdown: Vec<VillageBreakdownStat> = scoped_villages
+        .iter()
+        .map(|vid| {
+            let v_socs: Vec<&SocietyBreakdownStat> = society_breakdown
+                .iter()
+                .filter(|s| &s.village_id == vid)
+                .collect();
+            let members: usize = v_socs.iter().map(|s| s.members).sum();
+            let total_milk: f64 = v_socs.iter().map(|s| s.total_milk).sum();
+            let in_milk: u64 = v_socs.iter().map(|s| s.in_milk).sum();
+            let dry: u64 = v_socs.iter().map(|s| s.dry).sum();
+            let services_count: usize = v_socs.iter().map(|s| s.services_count).sum();
+            VillageBreakdownStat {
+                village_id: vid.clone(),
+                village_name: v_names.get(vid).cloned().unwrap_or_else(|| vid.clone()),
+                societies: v_socs.len(),
+                members,
+                total_milk: round2(total_milk),
+                in_milk,
+                dry,
+                services_count,
+            }
+        })
+        .collect();
+
     let avg_services_per_member = if total_members > 0 {
         total_service_allocations as f64 / total_members as f64
     } else {
         0.0
     };
 
+    let (resp_vid, resp_vname, resp_code) = if scoped_villages.len() == 1 {
+        let vid = scoped_villages[0].clone();
+        let vname = v_names.get(&vid).cloned().unwrap_or_else(|| vid.clone());
+        (vid, vname, auth.society_code)
+    } else {
+        (
+            "all".to_string(),
+            "Madurai Union (All Villages)".to_string(),
+            "MDMPU".to_string(),
+        )
+    };
+
     Ok(Json(VillageAnalyticsResponse {
-        village_id: auth.village_id,
-        village_name: auth.village_name,
-        society_code: auth.society_code,
+        village_id: resp_vid,
+        village_name: resp_vname,
+        society_code: resp_code,
         total_members,
         total_milk_liters: round2(total_milk_liters),
         avg_milk_liters: round1(avg_milk_liters),
@@ -291,5 +476,7 @@ pub async fn get_analytics(
         herd_buckets,
         top_producers,
         source_sheets,
+        society_breakdown,
+        village_breakdown,
     }))
 }

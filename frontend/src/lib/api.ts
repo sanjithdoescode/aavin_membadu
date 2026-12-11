@@ -1,11 +1,16 @@
 import type {
+  ColumnMeta,
+  CustomScheme,
   ImportCommitResponse,
   ImportPreviewResponse,
   ImportRowCandidate,
   MemberRecord,
+  MilkSocietyInfo,
+  OrgHierarchyResponse,
   RecordsListResponse,
   SchemaResponse,
   UpsertMemberPayload,
+  UserRole,
   VillageAnalytics,
   VillageUser,
 } from "@/types/membadu";
@@ -88,14 +93,28 @@ export async function fetchCurrentUser(): Promise<VillageUser> {
   return request<VillageUser>("/api/auth/me");
 }
 
-export async function changePassword(current_password: string, new_password: string): Promise<{ message: string }> {
-  return request<{ message: string }>("/api/auth/change-password", {
+export async function changePassword(
+  current_password: string,
+  new_password: string,
+): Promise<{ message: string; token: string }> {
+  const res = await request<{ message: string; token: string }>("/api/auth/change-password", {
     method: "POST",
     body: JSON.stringify({ current_password, new_password }),
   });
+  if (res.token) {
+    const curUser = getStoredUser();
+    if (curUser) {
+      setAuthSession(res.token, curUser);
+    } else {
+      localStorage.setItem(TOKEN_STORAGE_KEY, res.token);
+    }
+  }
+  return res;
 }
 
 export type RecordFilters = {
+  village_id?: string;
+  society_id?: string;
   search?: string;
   service?: string;
   category?: string;
@@ -103,10 +122,14 @@ export type RecordFilters = {
   tab?: string;
   sort?: string;
   order?: "asc" | "desc";
+  page?: number;
+  limit?: number;
 };
 
 export async function fetchRecords(filters: RecordFilters = {}): Promise<RecordsListResponse> {
   const params = new URLSearchParams();
+  if (filters.village_id && filters.village_id !== "all") params.set("village_id", filters.village_id);
+  if (filters.society_id && filters.society_id !== "all") params.set("society_id", filters.society_id);
   if (filters.search?.trim()) params.set("search", filters.search.trim());
   if (filters.service && filters.service !== "all") params.set("service", filters.service);
   if (filters.category && filters.category !== "all") params.set("category", filters.category);
@@ -114,12 +137,15 @@ export async function fetchRecords(filters: RecordFilters = {}): Promise<Records
   if (filters.tab && filters.tab !== "all") params.set("tab", filters.tab);
   if (filters.sort) params.set("sort", filters.sort);
   if (filters.order) params.set("order", filters.order);
+  if (filters.page) params.set("page", String(filters.page));
+  if (filters.limit) params.set("limit", String(filters.limit));
   const qs = params.toString();
   return request<RecordsListResponse>(`/api/records${qs ? `?${qs}` : ""}`);
 }
 
-export async function fetchRecord(id: string): Promise<MemberRecord> {
-  return request<MemberRecord>(`/api/records/${encodeURIComponent(id)}`);
+export async function fetchRecord(id: string, villageId?: string): Promise<MemberRecord> {
+  const qs = villageId && villageId !== "all" ? `?village_id=${encodeURIComponent(villageId)}` : "";
+  return request<MemberRecord>(`/api/records/${encodeURIComponent(id)}${qs}`);
 }
 
 export async function createRecord(payload: UpsertMemberPayload): Promise<MemberRecord> {
@@ -136,27 +162,40 @@ export async function updateRecord(id: string, payload: UpsertMemberPayload): Pr
   });
 }
 
-export async function deleteRecord(id: string): Promise<{ deleted: boolean }> {
-  return request<{ deleted: boolean }>(`/api/records/${encodeURIComponent(id)}`, {
+export async function deleteRecord(id: string, villageId?: string): Promise<{ deleted: boolean }> {
+  const qs = villageId && villageId !== "all" ? `?village_id=${encodeURIComponent(villageId)}` : "";
+  return request<{ deleted: boolean }>(`/api/records/${encodeURIComponent(id)}${qs}`, {
     method: "DELETE",
   });
 }
 
-export async function bulkDeleteRecords(ids: string[]): Promise<{ deleted_count: number }> {
+export async function bulkDeleteRecords(ids: string[], village_id?: string): Promise<{ deleted_count: number }> {
   return request<{ deleted_count: number }>("/api/records/bulk-delete", {
     method: "POST",
-    body: JSON.stringify({ ids }),
+    body: JSON.stringify({ ids, village_id }),
   });
 }
 
-export async function fetchAnalytics(): Promise<VillageAnalytics> {
-  return request<VillageAnalytics>("/api/analytics");
+export async function fetchAnalytics(villageId?: string, societyId?: string): Promise<VillageAnalytics> {
+  const params = new URLSearchParams();
+  if (villageId && villageId !== "all") params.set("village_id", villageId);
+  if (societyId && societyId !== "all") params.set("society_id", societyId);
+  const qs = params.toString();
+  return request<VillageAnalytics>(`/api/analytics${qs ? `?${qs}` : ""}`);
 }
 
-export async function previewSpreadsheetImport(file: File): Promise<ImportPreviewResponse> {
+export async function previewSpreadsheetImport(
+  file: File,
+  villageId?: string,
+  societyId?: string,
+): Promise<ImportPreviewResponse> {
   const form = new FormData();
   form.append("file", file);
-  return request<ImportPreviewResponse>("/api/records/import/preview", {
+  const params = new URLSearchParams();
+  if (villageId && villageId !== "all") params.set("village_id", villageId);
+  if (societyId && societyId !== "all") params.set("society_id", societyId);
+  const qs = params.toString();
+  return request<ImportPreviewResponse>(`/api/records/import/preview${qs ? `?${qs}` : ""}`, {
     method: "POST",
     body: form,
   });
@@ -165,18 +204,33 @@ export async function previewSpreadsheetImport(file: File): Promise<ImportPrevie
 export async function commitSpreadsheetImport(
   mode: "upsert" | "skip_existing",
   rows: ImportRowCandidate[],
+  village_id?: string,
+  default_society_id?: string,
 ): Promise<ImportCommitResponse> {
   return request<ImportCommitResponse>("/api/records/import/commit", {
     method: "POST",
-    body: JSON.stringify({ mode, rows }),
+    body: JSON.stringify({ mode, rows, village_id, default_society_id }),
   });
 }
 
-export async function downloadExportFile(format: "csv" | "xlsx", ids?: string[], template = false) {
+export async function downloadExportFile(
+  format: "csv" | "xlsx" | "pdf",
+  ids?: string[],
+  template = false,
+  filters?: Omit<RecordFilters, "page" | "limit" | "sort" | "order">,
+) {
   const token = getStoredToken();
   const params = new URLSearchParams();
   if (ids && ids.length > 0) params.set("ids", ids.join(","));
   if (template) params.set("template", "true");
+  if (filters?.village_id && filters.village_id !== "all") params.set("village_id", filters.village_id);
+  if (filters?.society_id && filters.society_id !== "all") params.set("society_id", filters.society_id);
+  if (filters?.search?.trim()) params.set("search", filters.search.trim());
+  if (filters?.service && filters.service !== "all") params.set("service", filters.service);
+  if (filters?.category && filters.category !== "all") params.set("category", filters.category);
+  if (filters?.source_sheet && filters.source_sheet !== "all") params.set("source_sheet", filters.source_sheet);
+  if (filters?.tab && filters.tab !== "all") params.set("tab", filters.tab);
+
   const qs = params.toString();
   const res = await fetch(`/api/records/export/${format}${qs ? `?${qs}` : ""}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -193,4 +247,146 @@ export async function downloadExportFile(format: "csv" | "xlsx", ids?: string[],
   a.download = match?.[1] ?? `aavin-membadu.${format}`;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+// --- Organization Hierarchy & Milk Societies ---
+
+export async function fetchOrgHierarchy(): Promise<OrgHierarchyResponse> {
+  return request<OrgHierarchyResponse>("/api/org/hierarchy");
+}
+
+export async function createDistrict(payload: { code: string; name: string; tamil_name: string }) {
+  return request("/api/org/districts", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function deleteDistrict(code: string) {
+  return request(`/api/org/districts/${encodeURIComponent(code)}`, { method: "DELETE" });
+}
+
+export async function createUnion(payload: { code: string; name: string; district_codes: string[] }) {
+  return request("/api/org/unions", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function deleteUnion(code: string) {
+  return request(`/api/org/unions/${encodeURIComponent(code)}`, { method: "DELETE" });
+}
+
+export async function createBmc(payload: {
+  code: string;
+  name: string;
+  district_code: string;
+  union_code: string;
+}) {
+  return request("/api/org/bmcs", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function deleteBmc(code: string) {
+  return request(`/api/org/bmcs/${encodeURIComponent(code)}`, { method: "DELETE" });
+}
+
+export async function createVillage(payload: {
+  id?: string;
+  name: string;
+  tamil_name: string;
+  society_code: string;
+  district_code: string;
+  union_code: string;
+  bmc_code: string;
+}) {
+  return request("/api/org/villages", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function fetchSocieties(villageId?: string): Promise<MilkSocietyInfo[]> {
+  const qs = villageId && villageId !== "all" ? `?village_id=${encodeURIComponent(villageId)}` : "";
+  return request<MilkSocietyInfo[]>(`/api/org/societies${qs}`);
+}
+
+export async function createSociety(payload: {
+  village_id?: string;
+  code: string;
+  name: string;
+  tamil_name: string;
+}): Promise<MilkSocietyInfo> {
+  return request<MilkSocietyInfo>("/api/org/societies", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteSociety(societyId: string) {
+  return request(`/api/org/societies/${encodeURIComponent(societyId)}`, { method: "DELETE" });
+}
+
+// --- Dynamic Custom Schemes ---
+
+export async function fetchSchemes(): Promise<{
+  core_services: ColumnMeta[];
+  custom_schemes: CustomScheme[];
+}> {
+  return request("/api/schemes");
+}
+
+export async function createScheme(payload: {
+  code: string;
+  label: string;
+  tamil_label: string;
+  category: string;
+  description: string;
+  effective_from: string;
+}): Promise<CustomScheme> {
+  return request<CustomScheme>("/api/schemes", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateScheme(
+  id: string,
+  payload: {
+    label: string;
+    tamil_label: string;
+    category: string;
+    description: string;
+    effective_from: string;
+    active: boolean;
+  },
+): Promise<CustomScheme> {
+  return request<CustomScheme>(`/api/schemes/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteScheme(id: string) {
+  return request(`/api/schemes/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+// --- User Management (Admin) ---
+
+export async function fetchUsers(): Promise<VillageUser[]> {
+  return request<VillageUser[]>("/api/users");
+}
+
+export async function createUser(payload: {
+  username: string;
+  password: string;
+  role: UserRole;
+  village_id?: string;
+  society_id?: string;
+}): Promise<VillageUser> {
+  return request<VillageUser>("/api/users", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateUserStatus(id: string, active: boolean): Promise<VillageUser> {
+  return request<VillageUser>(`/api/users/${encodeURIComponent(id)}/status`, {
+    method: "PUT",
+    body: JSON.stringify({ active }),
+  });
+}
+
+export async function deleteUser(id: string) {
+  return request(`/api/users/${encodeURIComponent(id)}`, { method: "DELETE" });
 }

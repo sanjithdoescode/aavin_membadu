@@ -1,28 +1,43 @@
 import { MapPin, TableProperties } from "lucide-react";
-import { CATEGORY_COLORS, type ColumnMeta, type VillageInfo } from "@/types/membadu";
+import { CATEGORY_COLORS, type ColumnMeta, type CustomScheme, type MilkSocietyInfo, type VillageInfo } from "@/types/membadu";
 
 export function SchemaGuideView({
   coreColumns,
   serviceColumns,
+  customSchemes = [],
   villages,
+  milkSocieties = [],
   currentVillageId,
 }: {
   coreColumns: ColumnMeta[];
   serviceColumns: ColumnMeta[];
+  customSchemes?: CustomScheme[];
   villages: VillageInfo[];
+  milkSocieties?: MilkSocietyInfo[];
   currentVillageId: string;
 }) {
-  const allCols = [...coreColumns, ...serviceColumns];
+  const customCols: ColumnMeta[] = customSchemes
+    .filter((cs) => cs.active)
+    .map((cs, idx) => ({
+      column_no: 31 + idx,
+      key: cs.key,
+      label: `${cs.label} (${cs.code})`,
+      tamil_label: cs.tamil_label || cs.code,
+      section: "services",
+      category: cs.category,
+      description: cs.description || `Effective ${cs.effective_from}`,
+    }));
+
+  const allCols = [...coreColumns, ...serviceColumns, ...customCols];
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-5 p-4 sm:p-6">
-      {/* 5 Villages Directory */}
       <section className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border)">
         <div className="flex items-center justify-between border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-3">
           <div>
-            <h2 className="text-xs font-medium">Aavin Madurai · 5 Isolated Village Societies</h2>
+            <h2 className="text-xs font-medium">Aavin Madurai · Cooperative Villages &amp; Milk Societies</h2>
             <p className="mt-0.5 text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
-              Each society logs in independently to maintain its dedicated MongoDB collection.
+              District → Union → BMC → Villages → Milk Societies ({milkSocieties.length} active societies)
             </p>
           </div>
           <MapPin className="size-4 text-[#278ecd]" />
@@ -30,6 +45,7 @@ export function SchemaGuideView({
         <div className="grid grid-cols-1 gap-px bg-(--obsidian-dashboard-shell-border) sm:grid-cols-2 lg:grid-cols-5">
           {villages.map((v) => {
             const isCurrent = v.id === currentVillageId;
+            const socs = milkSocieties.filter((s) => s.village_id === v.id);
             return (
               <div key={v.id} className="flex flex-col justify-between bg-(--obsidian-dashboard-shell-background) p-3.5">
                 <div>
@@ -43,9 +59,18 @@ export function SchemaGuideView({
                   </div>
                   <div className="mt-1.5 text-xs font-medium">{v.name}</div>
                   <div className="text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">{v.tamil_name}</div>
+                  {socs.length > 0 && (
+                    <ul className="mt-2 space-y-0.5 border-t border-(--obsidian-dashboard-shell-border) pt-2 text-[10px] text-(--obsidian-dashboard-shell-text-muted)">
+                      {socs.map((s) => (
+                        <li key={s.society_id} className="truncate">
+                          <span className="font-mono text-[#278ecd]">{s.code}</span> {s.name}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
                 <div className="mt-3 border-t border-(--obsidian-dashboard-shell-border) pt-2 font-mono text-[10px] text-(--obsidian-dashboard-shell-text-muted)">
-                  ID: {v.default_username}
+                  BMC: {v.bmc_code} · ID: {v.default_username}
                 </div>
               </div>
             );
@@ -53,13 +78,14 @@ export function SchemaGuideView({
         </div>
       </section>
 
-      {/* Complete 30-Column Reference */}
       <section className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border)">
         <div className="flex items-center justify-between border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-3">
           <div>
-            <h2 className="text-xs font-medium">Unified 30-Parameter Register Specification (Columns 1–30)</h2>
+            <h2 className="text-xs font-medium">
+              Unified Register Specification ({allCols.length} Parameters: Columns 1–30 + Dynamic Schemes)
+            </h2>
             <p className="mt-0.5 text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
-              Exact column order used for Excel consolidation, exports, and database storage.
+              Exact column order used for Excel consolidation, CSV/XLSX/PDF exports, and MongoDB storage.
             </p>
           </div>
           <TableProperties className="size-4 text-(--obsidian-dashboard-shell-accent)" />
