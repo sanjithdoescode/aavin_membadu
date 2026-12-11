@@ -84,7 +84,7 @@
   inset: 0;
   width: 100%;
   height: 100%;
-  background-image: url("/landing/hero-overlay.png");
+  background-image: url("/landing/hero-overlay.webp");
   background-repeat: repeat;
   background-size: 256px 256px;
   pointer-events: none;

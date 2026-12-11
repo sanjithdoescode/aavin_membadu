@@ -979,3 +979,65 @@ async fn test_society_user_rbac_and_deactivation() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_schema_etag_and_conditional_304() {
+    with_test_app(5, |ctx| async move {
+        let (status1, headers1, body1) =
+            send_raw(&ctx.app, Method::GET, "/api/schema", None, None, Vec::new()).await;
+        assert_eq!(status1, StatusCode::OK);
+        assert!(!body1.is_empty());
+
+        let etag = headers1
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .expect("missing ETag header on /api/schema")
+            .to_string();
+        assert_eq!(
+            headers1.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        // Conditional request with matching ETag returns 304 Not Modified and empty body
+        let req_304 = Request::builder()
+            .method(Method::GET)
+            .uri("/api/schema")
+            .header("if-none-match", etag.as_str())
+            .body(Body::empty())
+            .expect("valid conditional request");
+        let res_304 = ctx
+            .app
+            .clone()
+            .oneshot(req_304)
+            .await
+            .expect("router oneshot call failed");
+        assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            res_304.headers().get("etag").and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        let bytes_304 = res_304
+            .into_body()
+            .collect()
+            .await
+            .expect("collect 304 body")
+            .to_bytes();
+        assert!(bytes_304.is_empty(), "304 response must have empty body");
+
+        // Mismatched ETag returns 200 OK with full payload
+        let req_200 = Request::builder()
+            .method(Method::GET)
+            .uri("/api/schema")
+            .header("if-none-match", "\"stale-etag\"")
+            .body(Body::empty())
+            .expect("valid request with stale etag");
+        let res_200 = ctx
+            .app
+            .clone()
+            .oneshot(req_200)
+            .await
+            .expect("router oneshot call failed");
+        assert_eq!(res_200.status(), StatusCode::OK);
+    })
+    .await;
+}

@@ -13,7 +13,7 @@ const EMBLEMS = [
   },
   {
     title: "Aavin Membadu · Madurai",
-    icon: "/branding/aavin-membadu-logo.png",
+    icon: "/branding/aavin-membadu-logo-ui.webp",
     isWide: false,
     route: "/about" as const,
   },
@@ -35,9 +35,12 @@ export function Hero({ villages, parameterCount, onLaunchVillage, onNavigate }: 
       <div className="hero h-[640px] sm:h-[780px] lg:h-[880px] w-full overflow-hidden">
         <img
           className="masked-img"
-          src="/landing/hero-bg.jpg"
+          src="/landing/hero-bg.webp"
           alt="Dairy pasture morning landscape"
+          width={1600}
+          height={960}
           loading="eager"
+          fetchPriority="high"
         />
         <div className="hero-overlay" aria-hidden="true" />
       </div>
@@ -98,6 +101,9 @@ export function Hero({ villages, parameterCount, onLaunchVillage, onNavigate }: 
                 <img
                   src={item.icon}
                   alt={item.title}
+                  width={item.isWide ? 64 : 28}
+                  height={28}
+                  decoding="async"
                   className={item.isWide ? "h-7 w-auto object-contain" : "h-7 w-7 object-contain"}
                   loading="lazy"
                 />

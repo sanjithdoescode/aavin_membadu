@@ -41,8 +41,11 @@ export function Footer({ onNavigate }: FooterProps) {
   return (
     <section className="w-full h-[640px] sm:h-[740px] lg:h-[820px] p-2 sm:p-3 lg:p-4 relative overflow-x-hidden">
       <img
-        src="/landing/footer-bg.png"
+        src="/landing/footer-bg.webp"
         alt="Aavin Membadu Atmospheric Backdrop"
+        width={1600}
+        height={1000}
+        decoding="async"
         className="w-full h-full object-cover object-center rounded-2xl sm:rounded-3xl lg:rounded-4xl"
         loading="lazy"
       />
@@ -72,8 +75,11 @@ export function Footer({ onNavigate }: FooterProps) {
                 title="Aavin Membadu"
               >
                 <img
-                  src="/branding/aavin-membadu-logo.png"
+                  src="/branding/aavin-membadu-logo-ui.webp"
                   alt="Aavin Membadu"
+                  width={28}
+                  height={28}
+                  decoding="async"
                   className="h-6 w-6 sm:h-7 sm:w-7 object-contain"
                 />
               </button>

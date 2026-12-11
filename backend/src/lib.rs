@@ -218,9 +218,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .allow_headers([
             axum::http::header::AUTHORIZATION,
             axum::http::header::CONTENT_TYPE,
+            axum::http::header::IF_NONE_MATCH,
             REQUEST_ID_HEADER,
         ])
-        .expose_headers([REQUEST_ID_HEADER]);
+        .expose_headers([REQUEST_ID_HEADER, axum::http::header::ETAG]);
 
     Router::new()
         .route("/api/health", get(routes::auth::health))

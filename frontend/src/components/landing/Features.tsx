@@ -138,17 +138,17 @@ function AnalyticsCardArtwork() {
 
 const MINI_CARDS = [
   {
-    images: ["/landing/photos/milk-collection.jpg", "/landing/photos/ervaadi-cattle.jpg"],
+    images: ["/landing/photos/milk-collection.webp", "/landing/photos/ervaadi-cattle.webp"],
     rotation: "rotate-1 sm:rotate-2",
     title: "Consolidate multi-sheet Tamil & English village registers without manual errors",
   },
   {
-    images: ["/landing/photos/dairy-entrepreneur.jpg", "/landing/photos/kangayam.jpg"],
+    images: ["/landing/photos/dairy-entrepreneur.webp", "/landing/photos/kangayam.webp"],
     rotation: "-rotate-1 sm:-rotate-3",
     title: "Track KCC loans, cattle feed, AI breeding & welfare across 24 schemes",
   },
   {
-    images: ["/branding/aavin-logo.svg", "/branding/aavin-membadu-logo.png"],
+    images: ["/branding/aavin-logo.svg", "/branding/aavin-membadu-logo-ui.webp"],
     rotation: "rotate-1 sm:rotate-4",
     title: "Built with Rust, MongoDB & React for fast daily cooperative operations",
     whiteBg: true,
@@ -189,8 +189,11 @@ export function Features({ onLaunchLogin }: FeaturesProps) {
           {/* Card 1: 30-Parameter Register */}
           <div className="relative h-[340px] sm:h-[420px] lg:h-[520px] xl:h-[580px] w-full border border-zinc-800 rounded-2xl sm:rounded-3xl lg:rounded-4xl overflow-hidden">
             <img
-              src="/landing/feature-schema.jpg"
+              src="/landing/feature-schema.webp"
               alt="30-Parameter Register Matrix"
+              width={1024}
+              height={1024}
+              decoding="async"
               className="w-full h-full object-cover"
               loading="lazy"
             />
@@ -267,8 +270,11 @@ export function Features({ onLaunchLogin }: FeaturesProps) {
         {/* Center Tagline Showcase */}
         <div className="h-[300px] sm:h-[350px] lg:h-[400px] xl:h-[500px] w-full relative flex items-center justify-center overflow-hidden rounded-3xl">
           <img
-            src="/landing/features-glow.jpg"
+            src="/landing/features-glow.webp"
             alt="Atmospheric dark glow"
+            width={1600}
+            height={900}
+            decoding="async"
             className="h-full w-full object-contain opacity-95"
             loading="lazy"
           />
@@ -290,6 +296,9 @@ export function Features({ onLaunchLogin }: FeaturesProps) {
                   <img
                     key={img}
                     src={img}
+                    width={80}
+                    height={80}
+                    decoding="async"
                     style={{ transform: `rotate(${thumbRotations[idx % thumbRotations.length]}deg)` }}
                     alt={card.title}
                     className={`h-12 w-12 sm:h-16 sm:w-16 lg:h-20 lg:w-20 rounded-lg sm:rounded-xl border border-zinc-400 shadow-lg shadow-black ${

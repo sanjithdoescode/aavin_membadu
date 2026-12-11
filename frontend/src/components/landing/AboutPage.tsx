@@ -75,8 +75,11 @@ export function AboutPage({ onNavigate }: AboutPageProps) {
             <div className="mt-12 pt-8 border-t border-zinc-100 flex flex-col sm:flex-row sm:items-center justify-between gap-6">
               <div className="flex items-center gap-3">
                 <img
-                  src="/branding/aavin-membadu-logo.png"
+                  src="/branding/aavin-membadu-logo-ui.webp"
                   alt="Aavin Membadu Emblem"
+                  width={48}
+                  height={48}
+                  decoding="async"
                   className="h-12 w-12 object-contain"
                 />
                 <div className="flex flex-col">
