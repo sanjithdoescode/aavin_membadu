@@ -175,12 +175,12 @@ async fn resolve_village_society(
         let assigned = auth.society_id.as_deref().ok_or_else(|| {
             AppError::Forbidden("Society operator is missing an assigned society".to_string())
         })?;
-        if let Some(req) = requested_society_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if req != assigned {
-                return Err(AppError::Forbidden(
-                    "Cannot create or move records to another milk society".to_string(),
-                ));
-            }
+        if let Some(req) = requested_society_id.map(str::trim).filter(|s| !s.is_empty())
+            && req != assigned
+        {
+            return Err(AppError::Forbidden(
+                "Cannot create or move records to another milk society".to_string(),
+            ));
         }
         assigned.to_string()
     } else {
@@ -455,7 +455,7 @@ pub async fn list_records(
 
     let limit = query.limit.unwrap_or(25).clamp(1, 200);
     let total_items = filtered.len();
-    let total_pages = (total_items + limit - 1) / limit;
+    let total_pages = total_items.div_ceil(limit);
     let effective_pages = total_pages.max(1);
     let page = query.page.unwrap_or(1).clamp(1, effective_pages);
     let offset = (page - 1) * limit;
@@ -848,10 +848,10 @@ fn parse_sheet_rows(
                     if used_keys.insert(meta.key.to_string()) {
                         hits += 1;
                     }
-                } else if let Some(cs) = match_custom_scheme_by_header(cell, custom_schemes) {
-                    if used_keys.insert(cs.key.clone()) {
-                        hits += 1;
-                    }
+                } else if let Some(cs) = match_custom_scheme_by_header(cell, custom_schemes)
+                    && used_keys.insert(cs.key.clone())
+                {
+                    hits += 1;
                 }
             }
         }
@@ -893,18 +893,18 @@ fn parse_sheet_rows(
                         column_no: meta.column_no,
                     });
                 }
-            } else if let Some(cs) = match_custom_scheme_by_header(cell, custom_schemes) {
-                if used.insert(cs.key.clone()) {
-                    map.insert(col_idx, cs.key.clone());
-                    matched_columns.push(MatchedColumnInfo {
-                        sheet_name: sheet_name.to_string(),
-                        source_header: cell.trim().to_string(),
-                        source_col_index: col_idx + 1,
-                        mapped_key: cs.key.clone(),
-                        mapped_label: cs.label.clone(),
-                        column_no: 31,
-                    });
-                }
+            } else if let Some(cs) = match_custom_scheme_by_header(cell, custom_schemes)
+                && used.insert(cs.key.clone())
+            {
+                map.insert(col_idx, cs.key.clone());
+                matched_columns.push(MatchedColumnInfo {
+                    sheet_name: sheet_name.to_string(),
+                    source_header: cell.trim().to_string(),
+                    source_col_index: col_idx + 1,
+                    mapped_key: cs.key.clone(),
+                    mapped_label: cs.label.clone(),
+                    column_no: 31,
+                });
             }
         }
         (Some(h_idx), map, soc_idx)
@@ -1035,7 +1035,7 @@ pub async fn import_preview(
     let all_village_ids = load_all_village_ids(&state).await?;
     let target_village =
         auth.resolve_target_village(query.village_id.as_deref(), &all_village_ids)?;
-    let societies = load_societies_for_villages(&state, &[target_village.clone()]).await?;
+    let societies = load_societies_for_villages(&state, std::slice::from_ref(&target_village)).await?;
     let default_society =
         resolve_village_society(&state, &target_village, query.society_id.as_deref(), &auth).await?;
     let custom_schemes = load_custom_schemes(&state).await?;
@@ -1155,7 +1155,7 @@ pub async fn import_commit(
     let all_village_ids = load_all_village_ids(&state).await?;
     let target_village =
         auth.resolve_target_village(payload.village_id.as_deref(), &all_village_ids)?;
-    let societies = load_societies_for_villages(&state, &[target_village.clone()]).await?;
+    let societies = load_societies_for_villages(&state, std::slice::from_ref(&target_village)).await?;
     let default_society = resolve_village_society(
         &state,
         &target_village,
@@ -1506,22 +1506,22 @@ pub async fn export_xlsx(
 
         let mut c = 8_u16;
         for col in SERVICE_COLUMNS {
-            if let Some(entry) = r.services.get(col.key) {
-                if entry.received {
-                    let val = sanitize_spreadsheet_text(entry.detail.as_deref().unwrap_or("Yes"));
-                    ws.write_string(row, c, val)
-                        .map_err(|e| AppError::Internal(e.to_string()))?;
-                }
+            if let Some(entry) = r.services.get(col.key)
+                && entry.received
+            {
+                let val = sanitize_spreadsheet_text(entry.detail.as_deref().unwrap_or("Yes"));
+                ws.write_string(row, c, val)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
             }
             c += 1;
         }
         for cs in &active_custom {
-            if let Some(entry) = r.services.get(&cs.key) {
-                if entry.received {
-                    let val = sanitize_spreadsheet_text(entry.detail.as_deref().unwrap_or("Yes"));
-                    ws.write_string(row, c, val)
-                        .map_err(|e| AppError::Internal(e.to_string()))?;
-                }
+            if let Some(entry) = r.services.get(&cs.key)
+                && entry.received
+            {
+                let val = sanitize_spreadsheet_text(entry.detail.as_deref().unwrap_or("Yes"));
+                ws.write_string(row, c, val)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
             }
             c += 1;
         }

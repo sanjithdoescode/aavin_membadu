@@ -169,6 +169,11 @@ async fn test_health_schema_and_security_headers() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], "ok");
         assert_eq!(body["mongodb"], "connected");
+        assert!(body["latency_ms"].is_u64(), "missing latency_ms in health response");
+        assert!(
+            headers.contains_key("x-request-id"),
+            "missing x-request-id header"
+        );
 
         for required in [
             "x-content-type-options",

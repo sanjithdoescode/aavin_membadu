@@ -8,18 +8,23 @@ pub mod routes;
 pub mod schema;
 pub mod seed;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use axum::{
+    body::{to_bytes, Body},
     extract::{DefaultBodyLimit, Request},
-    http::{HeaderName, HeaderValue, Method},
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderName, HeaderValue, Method,
+    },
     middleware::{self, Next},
     response::Response,
     routing::{delete, get, post, put},
     Router,
 };
-use mongodb::bson::doc;
+use mongodb::bson::{doc, oid::ObjectId};
 use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
+use tracing::Instrument;
 
 use crate::{
     auth::LoginRateLimiter,
@@ -67,6 +72,98 @@ pub async fn init_app_state_with_config(config: AppConfig) -> Result<Arc<AppStat
         db,
         rate_limiter,
     }))
+}
+
+#[derive(Clone, Debug)]
+pub struct RequestId(pub String);
+
+const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+
+fn is_valid_request_id(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 64
+        && val.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+async fn request_id_middleware(mut req: Request, next: Next) -> Response {
+    let request_id = req
+        .headers()
+        .get(&REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| is_valid_request_id(v))
+        .map(str::to_string)
+        .unwrap_or_else(|| ObjectId::new().to_hex());
+
+    req.extensions_mut().insert(RequestId(request_id.clone()));
+
+    let method = req.method().clone();
+    let uri = req.uri().to_string();
+    let started = Instant::now();
+    let span = tracing::info_span!("http_request", request_id = %request_id);
+
+    let mut res = next.run(req).instrument(span).await;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let status = res.status().as_u16();
+    tracing::info!(
+        request_id = %request_id,
+        method = %method,
+        uri = %uri,
+        status,
+        elapsed_ms,
+        "HTTP request completed"
+    );
+
+    if let Ok(hv) = HeaderValue::from_str(&request_id) {
+        res.headers_mut().insert(REQUEST_ID_HEADER, hv);
+    }
+    res
+}
+
+async fn inject_5xx_request_id(req: Request, next: Next) -> Response {
+    let req_id = req.extensions().get::<RequestId>().map(|r| r.0.clone());
+    let res = next.run(req).await;
+
+    if !res.status().is_server_error() {
+        return res;
+    }
+
+    let Some(id) = req_id else {
+        return res;
+    };
+
+    let is_json = res
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("application/json"));
+    if !is_json {
+        return res;
+    }
+
+    let (mut parts, body) = res.into_parts();
+    let Ok(bytes) = to_bytes(body, 64 * 1024).await else {
+        return Response::from_parts(
+            parts,
+            Body::from(format!(
+                "{{\"error\":\"Internal server error\",\"code\":500,\"request_id\":\"{id}\"}}"
+            )),
+        );
+    };
+
+    if let Ok(mut json_val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(obj) = json_val.as_object_mut()
+    {
+        obj.entry("request_id")
+            .or_insert_with(|| serde_json::Value::String(id));
+        if let Ok(updated) = serde_json::to_vec(&json_val) {
+            parts.headers.remove(CONTENT_LENGTH);
+            return Response::from_parts(parts, Body::from(updated));
+        }
+    }
+
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 async fn security_headers(req: Request, next: Next) -> Response {
@@ -121,7 +218,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .allow_headers([
             axum::http::header::AUTHORIZATION,
             axum::http::header::CONTENT_TYPE,
-        ]);
+            REQUEST_ID_HEADER,
+        ])
+        .expose_headers([REQUEST_ID_HEADER]);
 
     Router::new()
         .route("/api/health", get(routes::auth::health))
@@ -186,9 +285,84 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .delete(routes::records::delete_record),
         )
         .route("/api/analytics", get(routes::analytics::get_analytics))
+        .layer(middleware::from_fn(inject_5xx_request_id))
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn(security_headers))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::{Request, StatusCode}};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_router() -> Router {
+        Router::new()
+            .route("/ok", get(|| async { "ok" }))
+            .route(
+                "/boom",
+                get(|| async { Result::<&'static str, AppError>::Err(AppError::Internal("secret db detail".into())) }),
+            )
+            .layer(middleware::from_fn(inject_5xx_request_id))
+            .layer(middleware::from_fn(request_id_middleware))
+    }
+
+    #[tokio::test]
+    async fn test_request_id_propagation_and_sanitized_5xx() {
+        let app = test_router();
+
+        // 1. Auto-generated X-Request-Id when missing
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri("/ok").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let generated = res
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_eq!(generated.len(), 24);
+
+        // 2. Valid caller-supplied X-Request-Id is preserved and attached to 5xx JSON body
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/boom")
+                    .header("x-request-id", "trace-abc-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(res.headers().get("x-request-id").unwrap(), "trace-abc-123");
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["code"], 500);
+        assert_eq!(json["error"], "Internal server error");
+        assert_eq!(json["request_id"], "trace-abc-123");
+
+        // 3. Invalid caller-supplied X-Request-Id is replaced
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ok")
+                    .header("x-request-id", "bad id with spaces!")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let replaced = res.headers().get("x-request-id").unwrap().to_str().unwrap();
+        assert_ne!(replaced, "bad id with spaces!");
+        assert_eq!(replaced.len(), 24);
+    }
 }

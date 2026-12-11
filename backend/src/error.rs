@@ -72,7 +72,7 @@ impl IntoResponse for AppError {
                         tracing::error!(error = %err, "MongoDB operation failed");
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            "Database operation failed".to_string(),
+                            "A database error occurred".to_string(),
                         )
                     }
                     AppError::Internal(msg) => {

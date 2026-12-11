@@ -53,8 +53,30 @@ export function SchemesManagerView({
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    let cancelled = false;
+    const run = async () => {
+      try {
+        const res = await fetchSchemes();
+        if (!cancelled) {
+          setCoreServices(res.core_services);
+          setCustomSchemes(res.custom_schemes);
+          setError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load schemes");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();

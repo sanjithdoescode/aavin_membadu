@@ -79,12 +79,12 @@ impl AuthUser {
     ) -> Result<String, AppError> {
         let req = requested.map(str::trim).filter(|s| !s.is_empty());
         if !self.is_admin() {
-            if let Some(v) = req {
-                if v != self.village_id {
-                    return Err(AppError::Forbidden(
-                        "Cannot access records outside your assigned village".to_string(),
-                    ));
-                }
+            if let Some(v) = req
+                && v != self.village_id
+            {
+                return Err(AppError::Forbidden(
+                    "Cannot access records outside your assigned village".to_string(),
+                ));
             }
             return Ok(self.village_id.clone());
         }
@@ -111,12 +111,12 @@ impl AuthUser {
     ) -> Result<Vec<String>, AppError> {
         let req = requested.map(str::trim).filter(|s| !s.is_empty());
         if !self.is_admin() {
-            if let Some(v) = req {
-                if v != self.village_id {
-                    return Err(AppError::Forbidden(
-                        "Cannot query records outside your assigned village".to_string(),
-                    ));
-                }
+            if let Some(v) = req
+                && v != self.village_id
+            {
+                return Err(AppError::Forbidden(
+                    "Cannot query records outside your assigned village".to_string(),
+                ));
             }
             return Ok(vec![self.village_id.clone()]);
         }
@@ -140,12 +140,12 @@ impl AuthUser {
                 .society_id
                 .as_deref()
                 .ok_or_else(|| AppError::Forbidden("Society account lacks an assigned society".to_string()))?;
-            if let Some(s) = req {
-                if s != assigned {
-                    return Err(AppError::Forbidden(
-                        "Cannot access records outside your assigned milk society".to_string(),
-                    ));
-                }
+            if let Some(s) = req
+                && s != assigned
+            {
+                return Err(AppError::Forbidden(
+                    "Cannot access records outside your assigned milk society".to_string(),
+                ));
             }
             return Ok(Some(assigned));
         }
@@ -226,10 +226,10 @@ impl LoginRateLimiter {
 }
 
 pub fn extract_client_ip(headers: &HeaderMap) -> String {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-            return first.to_string();
-        }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return first.to_string();
     }
     if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
         let ip = real_ip.trim();

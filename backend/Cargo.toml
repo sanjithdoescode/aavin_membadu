@@ -17,7 +17,7 @@ chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 dotenvy = "0.15"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 calamine = "0.39"
 rust_xlsxwriter = "0.84"
 csv = "1.3"

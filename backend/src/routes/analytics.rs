@@ -175,10 +175,10 @@ pub async fn get_analytics(
         let mut cursor = col.find(doc! {}).await?;
         while let Some(doc) = cursor.try_next().await? {
             let dto = MemberRecordDto::from_doc(doc, &custom_schemes);
-            if let Some(sf) = society_filter {
-                if dto.society_id != sf {
-                    continue;
-                }
+            if let Some(sf) = society_filter
+                && dto.society_id != sf
+            {
+                continue;
             }
             records.push(dto);
         }

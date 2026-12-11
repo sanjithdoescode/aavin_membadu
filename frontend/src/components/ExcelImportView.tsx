@@ -339,8 +339,8 @@ export function ExcelImportView({
                           >
                             {r.status === "new" ? "New" : "Exists"}
                           </span>
-                          {r.warnings.length > 0 && (
-                            <span title={r.warnings.join("; ")} className="ml-1 inline-flex align-middle text-(--obsidian-dashboard-shell-warning)">
+                          {(r.warnings?.length ?? 0) > 0 && (
+                            <span title={(r.warnings ?? []).join("; ")} className="ml-1 inline-flex align-middle text-(--obsidian-dashboard-shell-warning)">
                               <AlertTriangle className="size-3" />
                             </span>
                           )}

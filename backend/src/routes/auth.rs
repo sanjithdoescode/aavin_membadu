@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use axum::{
     extract::State,
@@ -27,19 +27,23 @@ pub struct HealthResponse {
     pub status: &'static str,
     pub service: &'static str,
     pub mongodb: &'static str,
+    pub latency_ms: u64,
 }
 
 pub async fn health(State(state): State<Arc<AppState>>) -> Result<Json<HealthResponse>, AppError> {
+    let started = Instant::now();
     state
         .db
         .database
         .run_command(doc! { "ping": 1 })
         .await?;
+    let latency_ms = started.elapsed().as_millis() as u64;
 
     Ok(Json(HealthResponse {
         status: "ok",
         service: "aavin-membadu",
         mongodb: "connected",
+        latency_ms,
     }))
 }
 

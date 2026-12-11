@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  backend:
+    name: Rust Backend (Clippy + Tests)
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Run cargo clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017
+        run: cargo test --no-fail-fast
+
+  frontend:
+    name: Frontend (Build, Lint & Playwright E2E)
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: bun install --frozen-lockfile
+      - name: Build frontend
+        working-directory: frontend
+        run: bun run build
+      - name: Lint frontend (zero warnings)
+        working-directory: frontend
+        run: bun run lint
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: bunx playwright install --with-deps chromium
+      - name: Run Playwright E2E suite
+        working-directory: frontend
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017
+        run: bun run test:e2e

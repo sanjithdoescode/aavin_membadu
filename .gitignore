@@ -5,3 +5,7 @@ node_modules/
 .vercel
 .DS_Store
 .env*
+frontend/test-results/
+frontend/playwright-report/
+frontend/blob-report/
+frontend/playwright/.cache/
