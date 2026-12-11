@@ -18,6 +18,13 @@ import type {
 const TOKEN_STORAGE_KEY = "aavin_membadu_token";
 const USER_STORAGE_KEY = "aavin_membadu_user";
 
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
 export class ApiError extends Error {
   status: number;
 
@@ -78,8 +85,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function fetchSchema(): Promise<SchemaResponse> {
-  return request<SchemaResponse>("/api/schema");
+export async function fetchSchema(signal?: AbortSignal): Promise<SchemaResponse> {
+  return request<SchemaResponse>("/api/schema", signal ? { signal } : undefined);
 }
 
 export async function loginVillage(username: string, password: string): Promise<{ token: string; user: VillageUser }> {
@@ -89,8 +96,8 @@ export async function loginVillage(username: string, password: string): Promise<
   });
 }
 
-export async function fetchCurrentUser(): Promise<VillageUser> {
-  return request<VillageUser>("/api/auth/me");
+export async function fetchCurrentUser(signal?: AbortSignal): Promise<VillageUser> {
+  return request<VillageUser>("/api/auth/me", signal ? { signal } : undefined);
 }
 
 export async function changePassword(
@@ -126,7 +133,7 @@ export type RecordFilters = {
   limit?: number;
 };
 
-export async function fetchRecords(filters: RecordFilters = {}): Promise<RecordsListResponse> {
+export async function fetchRecords(filters: RecordFilters = {}, signal?: AbortSignal): Promise<RecordsListResponse> {
   const params = new URLSearchParams();
   if (filters.village_id && filters.village_id !== "all") params.set("village_id", filters.village_id);
   if (filters.society_id && filters.society_id !== "all") params.set("society_id", filters.society_id);
@@ -140,7 +147,7 @@ export async function fetchRecords(filters: RecordFilters = {}): Promise<Records
   if (filters.page) params.set("page", String(filters.page));
   if (filters.limit) params.set("limit", String(filters.limit));
   const qs = params.toString();
-  return request<RecordsListResponse>(`/api/records${qs ? `?${qs}` : ""}`);
+  return request<RecordsListResponse>(`/api/records${qs ? `?${qs}` : ""}`, signal ? { signal } : undefined);
 }
 
 export async function fetchRecord(id: string, villageId?: string): Promise<MemberRecord> {
@@ -176,12 +183,16 @@ export async function bulkDeleteRecords(ids: string[], village_id?: string): Pro
   });
 }
 
-export async function fetchAnalytics(villageId?: string, societyId?: string): Promise<VillageAnalytics> {
+export async function fetchAnalytics(
+  villageId?: string,
+  societyId?: string,
+  signal?: AbortSignal,
+): Promise<VillageAnalytics> {
   const params = new URLSearchParams();
   if (villageId && villageId !== "all") params.set("village_id", villageId);
   if (societyId && societyId !== "all") params.set("society_id", societyId);
   const qs = params.toString();
-  return request<VillageAnalytics>(`/api/analytics${qs ? `?${qs}` : ""}`);
+  return request<VillageAnalytics>(`/api/analytics${qs ? `?${qs}` : ""}`, signal ? { signal } : undefined);
 }
 
 export async function previewSpreadsheetImport(

@@ -177,7 +177,13 @@ export function Navbar({ currentRoute, onNavigate, isAuthenticated, activeVillag
             className="flex items-center gap-3 cursor-pointer"
           >
             <span className="flex h-10 w-10 items-center justify-center">
-              <img src="/branding/aavin-membadu-logo.png" alt="Aavin Membadu Madurai Logo" className="h-10 w-10 object-contain" />
+              <img
+                src="/branding/aavin-membadu-logo-ui.webp"
+                alt="Aavin Membadu Madurai Logo"
+                width={40}
+                height={40}
+                className="h-10 w-10 object-contain"
+              />
             </span>
             <span className="text-white font-semibold text-lg sm:text-xl tracking-tight whitespace-nowrap">
               Aavin Membadu

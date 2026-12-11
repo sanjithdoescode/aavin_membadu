@@ -29,7 +29,14 @@ function StepPreviewCard({ stepIndex }: { stepIndex: number }) {
       <div className="w-full max-w-md rounded-2xl border border-zinc-200 bg-[#fcfaf7] p-5 sm:p-6 text-zinc-900 shadow-2xl">
         <div className="flex items-center justify-between border-b border-zinc-200 pb-3 mb-4">
           <div className="flex items-center gap-2.5">
-            <img src="/branding/aavin-membadu-logo.png" alt="Aavin Membadu" className="h-7 w-7 object-contain" />
+            <img
+              src="/branding/aavin-membadu-logo-ui.webp"
+              alt="Aavin Membadu"
+              width={28}
+              height={28}
+              decoding="async"
+              className="h-7 w-7 object-contain"
+            />
             <span className="text-sm font-semibold">Village Society Sign In</span>
           </div>
           <span className="rounded-md bg-emerald-100 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
@@ -203,9 +210,12 @@ export function HowItWorks() {
       <div className="w-full lg:w-[53%] rounded-2xl sm:rounded-3xl lg:rounded-4xl relative overflow-hidden min-h-[420px] sm:min-h-[480px]">
         <div className="absolute inset-0 rounded-2xl sm:rounded-3xl lg:rounded-4xl overflow-hidden">
           <img
-            src="/landing/howitworks-bg.png"
+            src="/landing/howitworks-bg.webp"
             className="w-full h-full object-cover"
             alt="How It Works Background"
+            width={1200}
+            height={1000}
+            decoding="async"
             loading="lazy"
           />
           <div className="absolute inset-0 bg-black/30" />

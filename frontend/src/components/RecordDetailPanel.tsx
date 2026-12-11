@@ -120,8 +120,11 @@ export function RecordDetailPanel({
           <div className="flex items-center gap-3.5">
             <div className="flex size-12 shrink-0 items-center justify-center">
               <img
-                src="/branding/aavin-membadu-logo.png"
+                src="/branding/aavin-membadu-logo-ui.webp"
                 alt="Aavin Membadu"
+                width={48}
+                height={48}
+                decoding="async"
                 className="size-full object-contain"
               />
             </div>

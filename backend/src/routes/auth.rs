@@ -1,9 +1,13 @@
 use std::{sync::Arc, time::Instant};
 
 use axum::{
+    body::Body,
     extract::State,
-    http::{header::CACHE_CONTROL, HeaderMap, HeaderValue},
-    response::IntoResponse,
+    http::{
+        header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY},
+        HeaderMap, HeaderValue, StatusCode,
+    },
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::Utc;
@@ -86,24 +90,51 @@ pub struct SchemaResponse {
     pub custom_schemes: Vec<CustomSchemeDto>,
 }
 
-pub async fn get_schema(State(state): State<Arc<AppState>>) -> Result<Json<SchemaResponse>, AppError> {
+/// Compute deterministic 64-bit FNV-1a digest for conditional ETag generation.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn etag_matches(if_none_match: Option<&HeaderValue>, current_etag: &str) -> bool {
+    let Some(raw) = if_none_match.and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    raw.split(',')
+        .map(str::trim)
+        .any(|candidate| candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == current_etag)
+}
+
+pub async fn get_schema(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
     let mut districts = Vec::new();
     let mut d_cur = state.db.districts_collection().find(doc! {}).await?;
     while let Some(d) = d_cur.try_next().await? {
         districts.push(d);
     }
+    districts.sort_by(|a, b| a.code.cmp(&b.code));
 
     let mut unions = Vec::new();
     let mut u_cur = state.db.unions_collection().find(doc! {}).await?;
     while let Some(u) = u_cur.try_next().await? {
         unions.push(u);
     }
+    unions.sort_by(|a, b| a.code.cmp(&b.code));
 
     let mut bmcs = Vec::new();
     let mut b_cur = state.db.bmcs_collection().find(doc! {}).await?;
     while let Some(b) = b_cur.try_next().await? {
         bmcs.push(b);
     }
+    bmcs.sort_by(|a, b| a.code.cmp(&b.code));
 
     let mut villages: Vec<SchemaVillageItem> = Vec::new();
     let mut v_cur = state.db.villages_collection().find(doc! {}).await?;
@@ -136,6 +167,7 @@ pub async fn get_schema(State(state): State<Arc<AppState>>) -> Result<Json<Schem
             })
             .collect();
     }
+    villages.sort_by(|a, b| a.id.cmp(&b.id));
     let _ = std::marker::PhantomData::<VillageDoc>;
 
     let mut milk_societies: Vec<SchemaSocietyItem> = Vec::new();
@@ -164,7 +196,7 @@ pub async fn get_schema(State(state): State<Arc<AppState>>) -> Result<Json<Schem
     }
     custom_schemes.sort_by(|a, b| a.code.cmp(&b.code));
 
-    Ok(Json(SchemaResponse {
+    let payload = SchemaResponse {
         districts,
         unions,
         bmcs,
@@ -173,7 +205,38 @@ pub async fn get_schema(State(state): State<Arc<AppState>>) -> Result<Json<Schem
         core_columns: CORE_COLUMNS,
         service_columns: SERVICE_COLUMNS,
         custom_schemes,
-    }))
+    };
+
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|err| AppError::Internal(format!("Failed to serialize schema response: {err}")))?;
+    let etag = format!("\"{}-{:016x}\"", body_bytes.len(), fnv1a_64(&body_bytes));
+    let etag_header = HeaderValue::from_str(&etag)
+        .map_err(|err| AppError::Internal(format!("Invalid ETag header value: {err}")))?;
+
+    if etag_matches(headers.get(IF_NONE_MATCH), &etag) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (ETAG, etag_header),
+                (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (VARY, HeaderValue::from_static("Accept-Encoding")),
+            ],
+            Body::empty(),
+        )
+            .into_response());
+    }
+
+    Ok((
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (ETAG, etag_header),
+            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (VARY, HeaderValue::from_static("Accept-Encoding")),
+        ],
+        Body::from(body_bytes),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -266,7 +329,7 @@ pub async fn login(
 pub async fn me(
     auth: AuthUser,
     State(state): State<Arc<AppState>>,
-) -> Result<Json<VillageUserPublic>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     let user = state
         .db
         .users_collection()
@@ -274,7 +337,10 @@ pub async fn me(
         .await?
         .ok_or_else(|| AppError::Unauthorized("Account not found".to_string()))?;
 
-    Ok(Json(VillageUserPublic::from(&user)))
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    Ok((resp_headers, Json(VillageUserPublic::from(&user))))
 }
 
 #[derive(Deserialize)]

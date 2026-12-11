@@ -54,7 +54,14 @@ export function WorkspaceShowcase({ onSelectVillageLogin }: WorkspaceShowcasePro
           <div>
             <div className="flex items-center gap-2.5 pb-4 border-b border-zinc-100">
               <div className="flex h-8 w-8 items-center justify-center">
-                <img src="/branding/aavin-membadu-logo.png" alt="Aavin Membadu" className="h-full w-full object-contain" />
+                <img
+                  src="/branding/aavin-membadu-logo-ui.webp"
+                  alt="Aavin Membadu"
+                  width={32}
+                  height={32}
+                  decoding="async"
+                  className="h-full w-full object-contain"
+                />
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-zinc-900 truncate">Aavin Membadu</div>

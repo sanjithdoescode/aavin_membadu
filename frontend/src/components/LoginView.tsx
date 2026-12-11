@@ -67,7 +67,14 @@ export function LoginView({
             </DashboardButton>
           )}
           <div className="flex size-9 shrink-0 items-center justify-center">
-            <img src="/branding/aavin-membadu-logo.png" alt="Aavin Membadu Logo" className="size-full object-contain" />
+            <img
+              src="/branding/aavin-membadu-logo-ui.webp"
+              alt="Aavin Membadu Logo"
+              width={36}
+              height={36}
+              decoding="async"
+              className="size-full object-contain"
+            />
           </div>
           <div className="flex flex-col">
             <span className="text-sm font-medium leading-none tracking-[-0.01em]">Aavin Membadu</span>
@@ -104,8 +111,11 @@ export function LoginView({
                 />
                 <div className="relative flex size-40 items-center justify-center sm:size-48">
                   <img
-                    src="/branding/aavin-membadu-logo.png"
+                    src="/branding/aavin-membadu-logo-ui.webp"
                     alt="Aavin Membadu Madurai Logo"
+                    width={192}
+                    height={192}
+                    fetchPriority="high"
                     className="size-full object-contain drop-shadow-[0_12px_28px_rgba(39,142,205,0.22)]"
                   />
                 </div>

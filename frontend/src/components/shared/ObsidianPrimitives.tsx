@@ -226,3 +226,28 @@ export function ShellDialog({
     </AnimatePresence>
   );
 }
+
+export function WorkspacePaneLoader({
+  label = "Loading workspace...",
+  fullScreen = false,
+  isDark = false,
+}: {
+  label?: string;
+  fullScreen?: boolean;
+  isDark?: boolean;
+}) {
+  return (
+    <div
+      className={cn(
+        "obsidian-dashboard-shell flex items-center justify-center bg-(--obsidian-dashboard-shell-background) text-xs text-(--obsidian-dashboard-shell-text-subtle)",
+        fullScreen ? "h-dvh w-full" : "min-h-64 flex-1 p-6",
+        isDark && "dark",
+      )}
+    >
+      <div className="flex items-center gap-2.5 rounded-lg border border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-sidebar) px-3.5 py-2 shadow-xs">
+        <span className="size-2 animate-pulse rounded-full bg-(--obsidian-dashboard-shell-accent)" aria-hidden />
+        <span>{label}</span>
+      </div>
+    </div>
+  );
+}

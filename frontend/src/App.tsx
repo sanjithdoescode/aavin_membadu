@@ -29,9 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { AccountDialog } from "@/components/AccountDialog";
-import { AnalyticsView } from "@/components/AnalyticsView";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DashboardButton,
   DashboardConfirmDialog,
@@ -49,16 +47,8 @@ import {
   type DashboardShellNavItem,
   type DashboardShellNavSection,
 } from "@/components/block/dashboard-shell";
-import { ExcelImportView } from "@/components/ExcelImportView";
-import { LandingShell } from "@/components/landing/LandingShell";
 import type { LandingRoute } from "@/components/landing/Navbar";
-import { LoginView } from "@/components/LoginView";
-import { OrgHierarchyView } from "@/components/OrgHierarchyView";
-import { RecordDetailPanel } from "@/components/RecordDetailPanel";
-import { RecordFormView } from "@/components/RecordFormView";
 import { RecordsTable, type RecordSortKey, type RecordSortState } from "@/components/RecordsTable";
-import { SchemaGuideView } from "@/components/SchemaGuideView";
-import { SchemesManagerView } from "@/components/SchemesManagerView";
 import { ErrorBoundary } from "@/components/shared/ErrorBoundary";
 import {
   BarDivider,
@@ -67,8 +57,42 @@ import {
   RollingCount,
   ShellDialog,
   StatTile,
+  WorkspacePaneLoader,
 } from "@/components/shared/ObsidianPrimitives";
-import { UsersManagerView } from "@/components/UsersManagerView";
+
+const LandingShell = lazy(() =>
+  import("@/components/landing/LandingShell").then((m) => ({ default: m.LandingShell })),
+);
+const LoginView = lazy(() =>
+  import("@/components/LoginView").then((m) => ({ default: m.LoginView })),
+);
+const AccountDialog = lazy(() =>
+  import("@/components/AccountDialog").then((m) => ({ default: m.AccountDialog })),
+);
+const AnalyticsView = lazy(() =>
+  import("@/components/AnalyticsView").then((m) => ({ default: m.AnalyticsView })),
+);
+const ExcelImportView = lazy(() =>
+  import("@/components/ExcelImportView").then((m) => ({ default: m.ExcelImportView })),
+);
+const OrgHierarchyView = lazy(() =>
+  import("@/components/OrgHierarchyView").then((m) => ({ default: m.OrgHierarchyView })),
+);
+const RecordDetailPanel = lazy(() =>
+  import("@/components/RecordDetailPanel").then((m) => ({ default: m.RecordDetailPanel })),
+);
+const RecordFormView = lazy(() =>
+  import("@/components/RecordFormView").then((m) => ({ default: m.RecordFormView })),
+);
+const SchemaGuideView = lazy(() =>
+  import("@/components/SchemaGuideView").then((m) => ({ default: m.SchemaGuideView })),
+);
+const SchemesManagerView = lazy(() =>
+  import("@/components/SchemesManagerView").then((m) => ({ default: m.SchemesManagerView })),
+);
+const UsersManagerView = lazy(() =>
+  import("@/components/UsersManagerView").then((m) => ({ default: m.UsersManagerView })),
+);
 import {
   bulkDeleteRecords,
   clearAuthSession,
@@ -81,6 +105,7 @@ import {
   fetchSchema,
   getStoredToken,
   getStoredUser,
+  isAbortError,
   setAuthSession,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -286,34 +311,42 @@ export function App() {
 
   // Bootstrap schema & validate existing token
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     async function boot() {
       try {
-        const schemaData = await fetchSchema();
-        if (!cancelled) setSchema(schemaData);
+        const schemaPromise = fetchSchema(controller.signal);
+        const mePromise = getStoredToken()
+          ? fetchCurrentUser(controller.signal).catch((err) => {
+              if (!isAbortError(err) && !controller.signal.aborted) {
+                clearAuthSession();
+              }
+              return null;
+            })
+          : Promise.resolve(null);
 
-        if (getStoredToken()) {
-          try {
-            const me = await fetchCurrentUser();
-            if (!cancelled) {
-              setUser(me);
-              setVillageFilter(me.role === "admin" ? "all" : me.village_id);
-              setSocietyFilter(me.role === "society_user" && me.society_id ? me.society_id : "all");
-            }
-          } catch {
-            clearAuthSession();
-            if (!cancelled) setUser(null);
-          }
+        const [schemaData, me] = await Promise.all([schemaPromise, mePromise]);
+        if (controller.signal.aborted) return;
+        setSchema(schemaData);
+        if (me) {
+          setUser(me);
+          setVillageFilter(me.role === "admin" ? "all" : me.village_id);
+          setSocietyFilter(me.role === "society_user" && me.society_id ? me.society_id : "all");
+        } else if (!getStoredToken()) {
+          setUser(null);
         }
       } catch (err) {
-        console.error("Bootstrap error:", err);
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          console.error("Bootstrap error:", err);
+        }
       } finally {
-        if (!cancelled) setBooting(false);
+        if (!controller.signal.aborted) {
+          setBooting(false);
+        }
       }
     }
     void boot();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, []);
 
@@ -345,106 +378,89 @@ export function App() {
     villageFilter,
   ]);
 
+  const recordsAbortRef = useRef<AbortController | null>(null);
+  const analyticsAbortRef = useRef<AbortController | null>(null);
+
   const refreshRecords = useCallback(async () => {
     if (!user) return;
+    recordsAbortRef.current?.abort();
+    const controller = new AbortController();
+    recordsAbortRef.current = controller;
+    await Promise.resolve();
+    if (controller.signal.aborted) return;
     setLoadingRecords(true);
     try {
-      const res = await fetchRecords({
-        ...activeFilterParams,
-        sort: sort.key,
-        order: sort.order,
-        page,
-        limit,
-      });
+      const res = await fetchRecords(
+        {
+          ...activeFilterParams,
+          sort: sort.key,
+          order: sort.order,
+          page,
+          limit,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
       setRecords(res.records);
       setSummary(res.summary);
       setPagination(res.pagination);
     } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) return;
       showToast(err instanceof Error ? err.message : "Failed to load records");
     } finally {
-      setLoadingRecords(false);
+      if (recordsAbortRef.current === controller) {
+        setLoadingRecords(false);
+      }
     }
   }, [activeFilterParams, limit, page, showToast, sort.key, sort.order, user]);
 
   const refreshAnalytics = useCallback(async () => {
     if (!user) return;
+    analyticsAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyticsAbortRef.current = controller;
+    await Promise.resolve();
+    if (controller.signal.aborted) return;
     setLoadingAnalytics(true);
     try {
       const effectiveVillage = isAdmin ? villageFilter : user.village_id;
       const effectiveSociety = isSocietyUser && user.society_id ? user.society_id : societyFilter;
-      const data = await fetchAnalytics(effectiveVillage, effectiveSociety);
+      const data = await fetchAnalytics(effectiveVillage, effectiveSociety, controller.signal);
+      if (controller.signal.aborted) return;
       setAnalytics(data);
     } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) return;
       showToast(err instanceof Error ? err.message : "Failed to load analytics");
     } finally {
-      setLoadingAnalytics(false);
+      if (analyticsAbortRef.current === controller) {
+        setLoadingAnalytics(false);
+      }
     }
   }, [isAdmin, isSocietyUser, showToast, societyFilter, user, villageFilter]);
 
   useEffect(() => {
     if (!user) return;
     let cancelled = false;
-    const run = async () => {
-      await Promise.resolve();
-      if (cancelled) return;
-      setLoadingRecords(true);
-      try {
-        const res = await fetchRecords({
-          ...activeFilterParams,
-          sort: sort.key,
-          order: sort.order,
-          page,
-          limit,
-        });
-        if (cancelled) return;
-        setRecords(res.records);
-        setSummary(res.summary);
-        setPagination(res.pagination);
-      } catch (err) {
-        if (!cancelled) {
-          showToast(err instanceof Error ? err.message : "Failed to load records");
-        }
-      } finally {
-        if (!cancelled) {
-          setLoadingRecords(false);
-        }
-      }
-    };
-    void run();
+    void Promise.resolve().then(() => {
+      if (!cancelled) void refreshRecords();
+    });
     return () => {
       cancelled = true;
+      recordsAbortRef.current?.abort();
     };
-  }, [activeFilterParams, limit, page, showToast, sort.key, sort.order, user]);
+  }, [refreshRecords, user]);
 
   useEffect(() => {
     if (!user || view !== "analytics") return;
     let cancelled = false;
-    const run = async () => {
-      await Promise.resolve();
-      if (cancelled) return;
-      setLoadingAnalytics(true);
-      try {
-        const effectiveVillage = isAdmin ? villageFilter : user.village_id;
-        const effectiveSociety = isSocietyUser && user.society_id ? user.society_id : societyFilter;
-        const data = await fetchAnalytics(effectiveVillage, effectiveSociety);
-        if (!cancelled) {
-          setAnalytics(data);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          showToast(err instanceof Error ? err.message : "Failed to load analytics");
-        }
-      } finally {
-        if (!cancelled) {
-          setLoadingAnalytics(false);
-        }
-      }
-    };
-    void run();
+    void Promise.resolve().then(() => {
+      if (!cancelled) void refreshAnalytics();
+    });
     return () => {
       cancelled = true;
+      analyticsAbortRef.current?.abort();
     };
-  }, [isAdmin, isSocietyUser, showToast, societyFilter, user, view, villageFilter]);
+  }, [refreshAnalytics, user, view]);
 
   const handleLoginSuccess = (token: string, loggedInUser: VillageUser) => {
     setAuthSession(token, loggedInUser);
@@ -659,39 +675,34 @@ export function App() {
 
   if (isLandingRoute) {
     return (
-      <LandingShell
-        route={route}
-        schema={schema}
-        user={user}
-        onNavigate={(next, villageId) => navigate(next, villageId)}
-      />
+      <Suspense fallback={<WorkspacePaneLoader fullScreen label="Loading Aavin Membadu..." />}>
+        <LandingShell
+          route={route}
+          schema={schema}
+          user={user}
+          onNavigate={(next, villageId) => navigate(next, villageId)}
+        />
+      </Suspense>
     );
   }
 
   if (booting) {
-    return (
-      <div
-        className={cn(
-          "obsidian-dashboard-shell flex h-dvh items-center justify-center bg-(--obsidian-dashboard-shell-background) text-xs text-(--obsidian-dashboard-shell-text-subtle)",
-          isDark && "dark",
-        )}
-      >
-        Loading Aavin Membadu...
-      </div>
-    );
+    return <WorkspacePaneLoader fullScreen isDark={isDark} label="Loading Aavin Membadu..." />;
   }
 
   if (!user || !schema || route === "/login") {
     return (
-      <LoginView
-        key={selectedVillageForLogin ?? "default"}
-        villages={schema?.villages ?? []}
-        initialVillageId={selectedVillageForLogin}
-        isDark={isDark}
-        onToggleDark={() => setIsDark((d) => !d)}
-        onBackToHome={() => navigate("/")}
-        onSuccess={handleLoginSuccess}
-      />
+      <Suspense fallback={<WorkspacePaneLoader fullScreen isDark={isDark} label="Loading sign in..." />}>
+        <LoginView
+          key={selectedVillageForLogin ?? "default"}
+          villages={schema?.villages ?? []}
+          initialVillageId={selectedVillageForLogin}
+          isDark={isDark}
+          onToggleDark={() => setIsDark((d) => !d)}
+          onBackToHome={() => navigate("/")}
+          onSuccess={handleLoginSuccess}
+        />
+      </Suspense>
     );
   }
 
@@ -808,7 +819,14 @@ export function App() {
           description: isAdmin ? "Madurai District Union" : `${user.village_name} · ${user.society_code}`,
           logo: (
             <span className="flex size-8 items-center justify-center overflow-hidden rounded-full">
-              <img src="/branding/aavin-membadu-logo.png" alt="Aavin Membadu" className="h-full w-full object-contain" />
+              <img
+                src="/branding/aavin-membadu-logo-ui.webp"
+                alt="Aavin Membadu"
+                width={32}
+                height={32}
+                decoding="async"
+                className="h-full w-full object-contain"
+              />
             </span>
           ),
         }}
@@ -1086,6 +1104,7 @@ export function App() {
         }
       >
         <ErrorBoundary key={view} scopeLabel="Workspace" onResetView={() => setView("records")}>
+        <Suspense fallback={<WorkspacePaneLoader isDark={isDark} />}>
         {view === "analytics" ? (
           <AnalyticsView
             analytics={analytics}
@@ -1456,6 +1475,7 @@ export function App() {
             </div>
           </div>
         )}
+        </Suspense>
         </ErrorBoundary>
 
         {/* Global Floating Toast */}
@@ -1470,17 +1490,21 @@ export function App() {
         </div>
 
         {/* Record Detail Modal */}
-        <RecordDetailPanel
-          record={detailRecord}
-          open={detailRecord !== null}
-          isDark={isDark}
-          serviceColumns={schema.service_columns}
-          customSchemes={schema.custom_schemes}
-          villageAvgMilk={villageAvgMilk}
-          onClose={() => setDetailRecord(null)}
-          onEdit={openEditModal}
-          onDelete={(rec) => setPendingDelete({ open: true, items: [rec] })}
-        />
+        <Suspense fallback={null}>
+          {detailRecord !== null && (
+            <RecordDetailPanel
+              record={detailRecord}
+              open={detailRecord !== null}
+              isDark={isDark}
+              serviceColumns={schema.service_columns}
+              customSchemes={schema.custom_schemes}
+              villageAvgMilk={villageAvgMilk}
+              onClose={() => setDetailRecord(null)}
+              onEdit={openEditModal}
+              onDelete={(rec) => setPendingDelete({ open: true, items: [rec] })}
+            />
+          )}
+        </Suspense>
 
         {/* Create / Edit Modal Dialog */}
         <ShellDialog
@@ -1494,40 +1518,46 @@ export function App() {
           title={editingRecord ? `Edit Record · ${editingRecord.member_name}` : `New Record · ${activeVillageName}`}
           subtitle="All 30 parameters + dynamic schemes · Aavin Madurai"
         >
-          <RecordFormView
-            key={editingRecord ? `edit-${editingRecord.id}` : `modal-new-${formModalSeed}`}
-            user={user}
-            villages={schema.villages}
-            milkSocieties={schema.milk_societies}
-            serviceColumns={schema.service_columns}
-            customSchemes={schema.custom_schemes}
-            defaultVillageId={isAdmin ? villageFilter : user.village_id}
-            defaultSocietyId={societyFilter}
-            nextSlNo={summary.next_sl_no}
-            editingRecord={editingRecord}
-            onSaved={(saved, addAnother) => {
-              showToast(editingRecord ? `Updated ${saved.member_name}` : `Added ${saved.member_name} (#${saved.sl_no})`);
-              void refreshRecords();
-              if (!addAnother) {
+          <Suspense fallback={<WorkspacePaneLoader isDark={isDark} label="Loading form..." />}>
+            <RecordFormView
+              key={editingRecord ? `edit-${editingRecord.id}` : `modal-new-${formModalSeed}`}
+              user={user}
+              villages={schema.villages}
+              milkSocieties={schema.milk_societies}
+              serviceColumns={schema.service_columns}
+              customSchemes={schema.custom_schemes}
+              defaultVillageId={isAdmin ? villageFilter : user.village_id}
+              defaultSocietyId={societyFilter}
+              nextSlNo={summary.next_sl_no}
+              editingRecord={editingRecord}
+              onSaved={(saved, addAnother) => {
+                showToast(editingRecord ? `Updated ${saved.member_name}` : `Added ${saved.member_name} (#${saved.sl_no})`);
+                void refreshRecords();
+                if (!addAnother) {
+                  setFormDialogOpen(false);
+                  setEditingRecord(null);
+                }
+              }}
+              onCancel={() => {
                 setFormDialogOpen(false);
                 setEditingRecord(null);
-              }
-            }}
-            onCancel={() => {
-              setFormDialogOpen(false);
-              setEditingRecord(null);
-            }}
-          />
+              }}
+            />
+          </Suspense>
         </ShellDialog>
 
         {/* Account & Password Modal */}
-        <AccountDialog
-          open={accountOpen}
-          onClose={() => setAccountOpen(false)}
-          isDark={isDark}
-          user={user}
-          onSuccessMessage={showToast}
-        />
+        <Suspense fallback={null}>
+          {accountOpen && (
+            <AccountDialog
+              open={accountOpen}
+              onClose={() => setAccountOpen(false)}
+              isDark={isDark}
+              user={user}
+              onSuccessMessage={showToast}
+            />
+          )}
+        </Suspense>
 
         {/* Confirm Delete Dialog */}
         <DashboardConfirmDialog
