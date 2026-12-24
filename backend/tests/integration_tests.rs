@@ -1528,3 +1528,688 @@ async fn test_list_records_single_village_normalizes_at_most_limit_rows_and_has_
     })
     .await;
 }
+
+/// Reference baseline computation for `/api/analytics` using in-memory `MemberRecordDto::from_doc`
+/// over the live MongoDB collections, used to verify exact JSON parity of the MongoDB `$facet` pipeline.
+async fn reference_analytics_json(
+    db: &aavin_membadu_backend::db::Db,
+    scoped_villages: &[String],
+    society_filter: Option<&str>,
+    auth_society_code: &str,
+) -> Value {
+    use aavin_membadu_backend::{
+        models::{CustomSchemeDoc, MemberRecordDto, MilkSocietyDoc},
+        schema::SERVICE_COLUMNS,
+    };
+    use futures_util::TryStreamExt;
+    use mongodb::bson::doc;
+    use std::collections::BTreeMap;
+
+    let round1 = |v: f64| (v * 10.0).round() / 10.0;
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    let mut cs_cur = db.custom_schemes_collection().find(doc! {}).await.unwrap();
+    let mut custom_schemes: Vec<CustomSchemeDoc> = Vec::new();
+    while let Some(c) = cs_cur.try_next().await.unwrap() {
+        if c.active {
+            custom_schemes.push(c);
+        }
+    }
+    custom_schemes.sort_by(|a, b| a.code.cmp(&b.code));
+
+    let mut soc_cur = db.milk_societies_collection().find(doc! {}).await.unwrap();
+    let mut societies: Vec<MilkSocietyDoc> = Vec::new();
+    while let Some(s) = soc_cur.try_next().await.unwrap() {
+        if scoped_villages.contains(&s.village_id)
+            && society_filter.is_none_or(|sf| s.society_id == sf)
+        {
+            societies.push(s);
+        }
+    }
+
+    let mut records: Vec<MemberRecordDto> = Vec::new();
+    for vid in scoped_villages {
+        let mut cur = db.records_collection(vid).find(doc! {}).await.unwrap();
+        while let Some(doc) = cur.try_next().await.unwrap() {
+            let dto = MemberRecordDto::from_doc(doc, &custom_schemes);
+            if society_filter.is_none_or(|sf| dto.society_id == sf) {
+                records.push(dto);
+            }
+        }
+    }
+
+    let total_members = records.len();
+    let total_milk_liters: f64 = records.iter().map(|r| r.milk_quantity_liters).sum();
+    let avg_milk_liters = if total_members > 0 {
+        total_milk_liters / total_members as f64
+    } else {
+        0.0
+    };
+    let max_milk_liters = records
+        .iter()
+        .map(|r| r.milk_quantity_liters)
+        .fold(0.0_f64, f64::max);
+    let total_in_milk: u64 = records.iter().map(|r| r.milch_animals_in_milk as u64).sum();
+    let total_dry: u64 = records.iter().map(|r| r.milch_animals_dry as u64).sum();
+    let total_animals = total_in_milk + total_dry;
+    let lactating_ratio_pct = if total_animals > 0 {
+        (total_in_milk as f64 / total_animals as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let mut total_service_allocations = 0_usize;
+    let mut service_adoption = Vec::new();
+    let mut cat_map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+    for svc in SERVICE_COLUMNS {
+        let count = records
+            .iter()
+            .filter(|r| r.services.get(svc.key).is_some_and(|e| e.received))
+            .count();
+        total_service_allocations += count;
+        let pct = if total_members > 0 {
+            (count as f64 / total_members as f64) * 100.0
+        } else {
+            0.0
+        };
+        service_adoption.push(json!({
+            "column_no": svc.column_no,
+            "key": svc.key,
+            "label": svc.label,
+            "tamil_label": svc.tamil_label,
+            "category": svc.category,
+            "is_custom": false,
+            "count": count,
+            "percentage": round1(pct),
+        }));
+        let e = cat_map.entry(svc.category.to_string()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += count;
+    }
+
+    for (idx, cs) in custom_schemes.iter().enumerate() {
+        let count = records
+            .iter()
+            .filter(|r| r.services.get(&cs.key).is_some_and(|e| e.received))
+            .count();
+        total_service_allocations += count;
+        let pct = if total_members > 0 {
+            (count as f64 / total_members as f64) * 100.0
+        } else {
+            0.0
+        };
+        service_adoption.push(json!({
+            "column_no": (31 + idx) as u8,
+            "key": cs.key,
+            "label": cs.label,
+            "tamil_label": cs.tamil_label,
+            "category": cs.category,
+            "is_custom": true,
+            "count": count,
+            "percentage": round1(pct),
+        }));
+        let e = cat_map.entry(cs.category.clone()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += count;
+    }
+
+    let category_breakdown: Vec<Value> = cat_map
+        .into_iter()
+        .map(|(cat, (svc_cnt, allocs))| {
+            let max_possible = total_members * svc_cnt;
+            let cov = if max_possible > 0 {
+                (allocs as f64 / max_possible as f64) * 100.0
+            } else {
+                0.0
+            };
+            json!({
+                "category": cat,
+                "service_count": svc_cnt,
+                "total_allocations": allocs,
+                "coverage_pct": round1(cov),
+            })
+        })
+        .collect();
+
+    let bucket_ranges: [(&str, f64, f64); 5] = [
+        ("0–35 L", 0.0, 35.0),
+        ("35–70 L", 35.0, 70.0),
+        ("70–105 L", 70.0, 105.0),
+        ("105–140 L", 105.0, 140.0),
+        ("140+ L", 140.0, f64::INFINITY),
+    ];
+    let milk_distribution: Vec<Value> = bucket_ranges
+        .iter()
+        .map(|(label, lo, hi)| {
+            let m: Vec<&MemberRecordDto> = records
+                .iter()
+                .filter(|r| r.milk_quantity_liters >= *lo && r.milk_quantity_liters < *hi)
+                .collect();
+            let sum: f64 = m.iter().map(|r| r.milk_quantity_liters).sum();
+            json!({ "label": label, "members": m.len(), "total_milk": round2(sum) })
+        })
+        .collect();
+
+    let herd_ranges: [(&str, u32, u32); 4] = [
+        ("0–2 Animals", 0, 2),
+        ("3–4 Animals", 3, 4),
+        ("5–6 Animals", 5, 6),
+        ("7+ Animals", 7, u32::MAX),
+    ];
+    let herd_buckets: Vec<Value> = herd_ranges
+        .iter()
+        .map(|(label, lo, hi)| {
+            let m: Vec<&MemberRecordDto> = records
+                .iter()
+                .filter(|r| r.total_milch_animals >= *lo && r.total_milch_animals <= *hi)
+                .collect();
+            let cnt = m.len();
+            let milk_sum: f64 = m.iter().map(|r| r.milk_quantity_liters).sum();
+            let anim_sum: u64 = m.iter().map(|r| r.total_milch_animals as u64).sum();
+            json!({
+                "label": label,
+                "members": cnt,
+                "avg_milk_liters": if cnt > 0 { round1(milk_sum / cnt as f64) } else { 0.0 },
+                "total_animals": anim_sum,
+            })
+        })
+        .collect();
+
+    let mut sorted = records.clone();
+    sorted.sort_by(|a, b| {
+        b.milk_quantity_liters
+            .partial_cmp(&a.milk_quantity_liters)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let top_producers: Vec<Value> = sorted
+        .into_iter()
+        .take(10)
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "sl_no": r.sl_no,
+                "member_number": r.member_number,
+                "member_name": r.member_name,
+                "village_id": r.village_id,
+                "society_id": r.society_id,
+                "society_name": r.society_name,
+                "milk_quantity_liters": r.milk_quantity_liters,
+                "milch_animals_in_milk": r.milch_animals_in_milk,
+                "milch_animals_dry": r.milch_animals_dry,
+                "services_count": r.services_count,
+            })
+        })
+        .collect();
+
+    let mut sheet_map: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+    for r in &records {
+        let e = sheet_map.entry(r.source_sheet.clone()).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 += r.milk_quantity_liters;
+    }
+    let source_sheets: Vec<Value> = sheet_map
+        .into_iter()
+        .map(|(name, (cnt, milk))| json!({ "sheet_name": name, "records": cnt, "total_milk": round2(milk) }))
+        .collect();
+
+    let mut soc_stats: BTreeMap<String, (usize, f64, u64, u64, usize)> = BTreeMap::new();
+    for r in &records {
+        let e = soc_stats.entry(r.society_id.clone()).or_insert((0, 0.0, 0, 0, 0));
+        e.0 += 1;
+        e.1 += r.milk_quantity_liters;
+        e.2 += r.milch_animals_in_milk as u64;
+        e.3 += r.milch_animals_dry as u64;
+        e.4 += r.services_count;
+    }
+    let society_breakdown: Vec<Value> = societies
+        .iter()
+        .map(|s| {
+            let (cnt, milk, im, dry, svcs) = soc_stats
+                .get(&s.society_id)
+                .copied()
+                .unwrap_or((0, 0.0, 0, 0, 0));
+            json!({
+                "society_id": s.society_id,
+                "code": s.code,
+                "name": s.name,
+                "tamil_name": s.tamil_name,
+                "village_id": s.village_id,
+                "village_name": s.village_name,
+                "members": cnt,
+                "total_milk": round2(milk),
+                "in_milk": im,
+                "dry": dry,
+                "services_count": svcs,
+            })
+        })
+        .collect();
+
+    let mut v_cur = db.villages_collection().find(doc! {}).await.unwrap();
+    let mut v_names: BTreeMap<String, String> = BTreeMap::new();
+    while let Some(v) = v_cur.try_next().await.unwrap() {
+        v_names.insert(v.id, v.name);
+    }
+    let village_breakdown: Vec<Value> = scoped_villages
+        .iter()
+        .map(|vid| {
+            let v_socs: Vec<&Value> = society_breakdown
+                .iter()
+                .filter(|s| s["village_id"].as_str() == Some(vid.as_str()))
+                .collect();
+            let members: u64 = v_socs.iter().map(|s| s["members"].as_u64().unwrap()).sum();
+            let total_milk: f64 = v_socs.iter().map(|s| s["total_milk"].as_f64().unwrap()).sum();
+            let in_milk: u64 = v_socs.iter().map(|s| s["in_milk"].as_u64().unwrap()).sum();
+            let dry: u64 = v_socs.iter().map(|s| s["dry"].as_u64().unwrap()).sum();
+            let svcs: u64 = v_socs
+                .iter()
+                .map(|s| s["services_count"].as_u64().unwrap())
+                .sum();
+            json!({
+                "village_id": vid,
+                "village_name": v_names.get(vid).cloned().unwrap_or_else(|| vid.clone()),
+                "societies": v_socs.len(),
+                "members": members,
+                "total_milk": round2(total_milk),
+                "in_milk": in_milk,
+                "dry": dry,
+                "services_count": svcs,
+            })
+        })
+        .collect();
+
+    let avg_services_per_member = if total_members > 0 {
+        total_service_allocations as f64 / total_members as f64
+    } else {
+        0.0
+    };
+    let (resp_vid, resp_vname, resp_code) = if scoped_villages.len() == 1 {
+        let vid = scoped_villages[0].clone();
+        let vname = v_names.get(&vid).cloned().unwrap_or_else(|| vid.clone());
+        (vid, vname, auth_society_code.to_string())
+    } else {
+        (
+            "all".to_string(),
+            "Madurai Union (All Villages)".to_string(),
+            "MDMPU".to_string(),
+        )
+    };
+
+    json!({
+        "village_id": resp_vid,
+        "village_name": resp_vname,
+        "society_code": resp_code,
+        "total_members": total_members,
+        "total_milk_liters": round2(total_milk_liters),
+        "avg_milk_liters": round1(avg_milk_liters),
+        "max_milk_liters": round2(max_milk_liters),
+        "total_in_milk": total_in_milk,
+        "total_dry": total_dry,
+        "total_animals": total_animals,
+        "lactating_ratio_pct": round1(lactating_ratio_pct),
+        "total_service_allocations": total_service_allocations,
+        "avg_services_per_member": round1(avg_services_per_member),
+        "service_adoption": service_adoption,
+        "category_breakdown": category_breakdown,
+        "milk_distribution": milk_distribution,
+        "herd_buckets": herd_buckets,
+        "top_producers": top_producers,
+        "source_sheets": source_sheets,
+        "society_breakdown": society_breakdown,
+        "village_breakdown": village_breakdown,
+    })
+}
+
+#[tokio::test]
+async fn test_analytics_org_and_schema_parity_edge_cases_and_regression() {
+    use aavin_membadu_backend::models::{MemberRecordDoc, ServiceEntry};
+    use chrono::Utc;
+    use futures_util::TryStreamExt;
+    use mongodb::bson::{doc, oid::ObjectId};
+    use std::collections::BTreeMap;
+
+    with_test_app(15, |ctx| async move {
+        let (admin_token, admin_user) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+        let (village_token, village_user) =
+            login_as(&ctx.app, "thirumanagalam", "Aavin@Thm2026").await;
+
+        // Grab a society under thirumanagalam and create a society_user for it
+        let (_, _, soc_list) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/org/societies?village_id=thirumanagalam",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        let thm_soc_id = soc_list[0]["society_id"].as_str().unwrap().to_string();
+        let thm_soc_name = soc_list[0]["name"].as_str().unwrap().to_string();
+        let thm_soc_code = soc_list[0]["code"].as_str().unwrap().to_string();
+
+        let (su_st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/users",
+            Some(&admin_token),
+            Some(json!({
+                "username": "agg_parity_soc",
+                "password": "AggParity@2026",
+                "role": "society_user",
+                "village_id": "thirumanagalam",
+                "society_id": thm_soc_id
+            })),
+        )
+        .await;
+        assert_eq!(su_st, StatusCode::CREATED);
+        let (soc_token, soc_user) = login_as(&ctx.app, "agg_parity_soc", "AggParity@2026").await;
+
+        // Edge case 1: Create an empty village with 0 records
+        let (ev_st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/org/villages",
+            Some(&admin_token),
+            Some(json!({
+                "id": "empty_parity_village",
+                "name": "Empty Parity Village",
+                "tamil_name": "காலி கிராமம்",
+                "society_code": "MD-EMP-99",
+                "district_code": "MDU",
+                "union_code": "MDMPU",
+                "bmc_code": "THM-BMC"
+            })),
+        )
+        .await;
+        assert_eq!(ev_st, StatusCode::CREATED);
+
+        // Edge case 2: Insert a raw record directly in MongoDB with:
+        // - received=false + non-empty whitespace-trimmed detail ("  50 kg feed  ") -> MUST count as received
+        // - received=false + whitespace-only detail ("   \t  ") -> MUST NOT count as received
+        // - legacy/unregistered custom service key ("legacy_old_scheme") with received=true -> MUST count in
+        //   per-record services_count (top_producers, society_breakdown, org services_availed)
+        //   but NOT in total_service_allocations (which only sums SERVICE_COLUMNS + active custom_schemes)
+        // - distinct highest milk_quantity_liters (999.75) so it is guaranteed #1 in top_producers
+        let now = Utc::now();
+        let mut edge_services = BTreeMap::new();
+        edge_services.insert(
+            "cattle_feed".to_string(),
+            ServiceEntry {
+                received: false,
+                detail: Some("  50 kg feed  ".to_string()),
+            },
+        );
+        edge_services.insert(
+            "mineral_mixture".to_string(),
+            ServiceEntry {
+                received: false,
+                detail: Some("   \t\n  ".to_string()),
+            },
+        );
+        edge_services.insert(
+            "legacy_old_scheme".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: Some("2024 grant".to_string()),
+            },
+        );
+        ctx.db
+            .records_collection("thirumanagalam")
+            .insert_one(MemberRecordDoc {
+                id: ObjectId::new(),
+                village_id: "thirumanagalam".to_string(),
+                society_id: thm_soc_id.clone(),
+                society_name: thm_soc_name,
+                society_code: thm_soc_code,
+                sl_no: 9999,
+                member_number: "EDGE-PARITY-9999".to_string(),
+                member_name: "Edge Parity Producer".to_string(),
+                milk_quantity_liters: 999.75,
+                milch_animals_in_milk: 6,
+                milch_animals_dry: 2,
+                services: edge_services,
+                source_sheet: "EdgeSheet".to_string(),
+                remarks: None,
+                created_by: "test".to_string(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        // Collect all village IDs in DB order
+        let mut v_cur = ctx.db.villages_collection().find(doc! {}).await.unwrap();
+        let mut all_vids = Vec::new();
+        while let Some(v) = v_cur.try_next().await.unwrap() {
+            all_vids.push(v.id);
+        }
+
+        // 1. Parity + zero-DTO-normalization regression for /api/analytics across all scopes & roles
+        let soc_analytics_uri =
+            format!("/api/analytics?village_id=thirumanagalam&society_id={thm_soc_id}");
+        let analytics_cases = [
+            (
+                "/api/analytics",
+                &admin_token,
+                all_vids.clone(),
+                None,
+                admin_user["society_code"].as_str().unwrap(),
+            ),
+            (
+                "/api/analytics?village_id=thirumanagalam",
+                &admin_token,
+                vec!["thirumanagalam".to_string()],
+                None,
+                admin_user["society_code"].as_str().unwrap(),
+            ),
+            (
+                "/api/analytics?village_id=empty_parity_village",
+                &admin_token,
+                vec!["empty_parity_village".to_string()],
+                None,
+                admin_user["society_code"].as_str().unwrap(),
+            ),
+            (
+                soc_analytics_uri.as_str(),
+                &admin_token,
+                vec!["thirumanagalam".to_string()],
+                Some(thm_soc_id.as_str()),
+                admin_user["society_code"].as_str().unwrap(),
+            ),
+            (
+                "/api/analytics",
+                &village_token,
+                vec!["thirumanagalam".to_string()],
+                None,
+                village_user["society_code"].as_str().unwrap(),
+            ),
+            (
+                "/api/analytics",
+                &soc_token,
+                vec!["thirumanagalam".to_string()],
+                Some(thm_soc_id.as_str()),
+                soc_user["society_code"].as_str().unwrap(),
+            ),
+        ];
+
+        for (uri, tok, scoped, soc_f, scode) in &analytics_cases {
+            let expected = reference_analytics_json(&ctx.db, scoped, *soc_f, scode).await;
+            let ((st, _, actual), norm_count) =
+                aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                    send_json(&ctx.app, Method::GET, uri, Some(tok), None)
+                })
+                .await;
+            assert_eq!(st, StatusCode::OK, "analytics failed for {uri}");
+            assert_eq!(
+                norm_count, 0,
+                "get_analytics ({uri}) must not call MemberRecordDto::from_doc, got {norm_count}"
+            );
+            assert_eq!(actual, expected, "analytics JSON parity mismatch for {uri}");
+        }
+
+        // Verify the edge-case producer is #1 in top_producers with services_count == 2
+        // (cattle_feed via trimmed detail + legacy_old_scheme; mineral_mixture whitespace-only excluded)
+        let (_, _, soc_analytics) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/analytics?village_id=thirumanagalam&society_id={thm_soc_id}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(soc_analytics["top_producers"][0]["member_number"], "EDGE-PARITY-9999");
+        assert_eq!(soc_analytics["top_producers"][0]["services_count"], 2);
+        // Verify society_breakdown services_count > total_service_allocations because of legacy_old_scheme
+        let soc_bd_svcs = soc_analytics["society_breakdown"][0]["services_count"]
+            .as_u64()
+            .unwrap();
+        let total_allocs = soc_analytics["total_service_allocations"].as_u64().unwrap();
+        assert_eq!(
+            soc_bd_svcs,
+            total_allocs + 1,
+            "society_breakdown.services_count must include legacy_old_scheme while total_service_allocations excludes it"
+        );
+
+        // 2. Regression + parity for /api/org/hierarchy and /api/org/societies across all 3 roles
+        for (role_label, tok) in [
+            ("admin", admin_token.as_str()),
+            ("village_user", village_token.as_str()),
+            ("society_user", soc_token.as_str()),
+        ] {
+            let ((h_st, _, hierarchy), h_norms) =
+                aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                    send_json(&ctx.app, Method::GET, "/api/org/hierarchy", Some(tok), None)
+                })
+                .await;
+            assert_eq!(h_st, StatusCode::OK, "hierarchy failed for {role_label}");
+            assert_eq!(
+                h_norms, 0,
+                "get_hierarchy ({role_label}) must not call MemberRecordDto::from_doc, got {h_norms}"
+            );
+
+            let ((s_st, _, societies), s_norms) =
+                aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                    send_json(&ctx.app, Method::GET, "/api/org/societies", Some(tok), None)
+                })
+                .await;
+            assert_eq!(s_st, StatusCode::OK, "list_societies failed for {role_label}");
+            assert_eq!(
+                s_norms, 0,
+                "list_societies ({role_label}) must not call MemberRecordDto::from_doc, got {s_norms}"
+            );
+
+            // milk_societies in /api/org/hierarchy must match /api/org/societies identically
+            assert_eq!(
+                hierarchy["milk_societies"], societies,
+                "hierarchy.milk_societies != list_societies for {role_label}"
+            );
+
+            // Cross-check thm_soc_id stats against analytics society_breakdown
+            let soc_entry = societies
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["society_id"] == thm_soc_id)
+                .expect("thm_soc_id present in societies");
+            assert_eq!(
+                soc_entry["services_availed"].as_u64().unwrap(),
+                soc_bd_svcs,
+                "org services_availed must match analytics society_breakdown.services_count for {role_label}"
+            );
+            assert_eq!(
+                soc_entry["members_count"],
+                soc_analytics["society_breakdown"][0]["members"]
+            );
+            assert_eq!(
+                soc_entry["total_milk_liters"],
+                soc_analytics["society_breakdown"][0]["total_milk"]
+            );
+        }
+
+        // 3. Regression + mutation invalidation for /api/schema ETag short-circuit
+        let ((st_cold, headers_cold, body_cold), cold_scans) =
+            aavin_membadu_backend::routes::auth::with_schema_full_scan_counter(|| {
+                send_raw(&ctx.app, Method::GET, "/api/schema", None, None, Vec::new())
+            })
+            .await;
+        assert_eq!(st_cold, StatusCode::OK);
+        assert_eq!(cold_scans, 1, "cold /api/schema should perform 1 full scan");
+        assert!(!body_cold.is_empty());
+        let etag1 = headers_cold
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .expect("etag on cold /api/schema")
+            .to_string();
+        assert_eq!(
+            headers_cold.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        assert_eq!(
+            headers_cold.get("vary").and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+
+        // Matching If-None-Match must return 304 Not Modified with 0 full scans!
+        let (res_304, scans_304) =
+            aavin_membadu_backend::routes::auth::with_schema_full_scan_counter(|| async {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/schema")
+                    .header("if-none-match", etag1.as_str())
+                    .body(Body::empty())
+                    .unwrap();
+                ctx.app.clone().oneshot(req).await.unwrap()
+            })
+            .await;
+        assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            scans_304, 0,
+            "304 Not Modified on /api/schema must skip full collection scans"
+        );
+        assert_eq!(
+            res_304.headers().get("etag").and_then(|v| v.to_str().ok()),
+            Some(etag1.as_str())
+        );
+
+        // Mutate metadata (create a new milk society) -> same If-None-Match must now return 200 OK with a new ETag!
+        let (mut_st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/org/societies",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": "empty_parity_village",
+                "code": "EMP-S01",
+                "name": "Empty Village Society 1",
+                "tamil_name": "காலி சங்கம் 1"
+            })),
+        )
+        .await;
+        assert_eq!(mut_st, StatusCode::CREATED);
+
+        let (res_after_mut, scans_after_mut) =
+            aavin_membadu_backend::routes::auth::with_schema_full_scan_counter(|| async {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/schema")
+                    .header("if-none-match", etag1.as_str())
+                    .body(Body::empty())
+                    .unwrap();
+                ctx.app.clone().oneshot(req).await.unwrap()
+            })
+            .await;
+        assert_eq!(
+            res_after_mut.status(),
+            StatusCode::OK,
+            "stale ETag after metadata mutation must return 200 OK"
+        );
+        assert_eq!(scans_after_mut, 1);
+        let etag2 = res_after_mut
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .expect("new etag")
+            .to_string();
+        assert_ne!(etag1, etag2, "ETag must change after metadata mutation");
+    })
+    .await;
+}

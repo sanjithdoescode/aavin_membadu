@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Instant};
+use std::{cell::Cell, future::Future, sync::Arc, time::Instant};
 
 use axum::{
     body::Body,
@@ -12,7 +12,10 @@ use axum::{
 };
 use chrono::Utc;
 use futures_util::TryStreamExt;
-use mongodb::bson::doc;
+use mongodb::{
+    bson::{doc, Bson, Document},
+    Collection,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -25,6 +28,27 @@ use crate::{
     schema::{CORE_COLUMNS, SERVICE_COLUMNS, VILLAGES},
     AppState,
 };
+
+tokio::task_local! {
+    static SCHEMA_FULL_SCAN_COUNT: Cell<usize>;
+}
+
+/// Runs an async block while counting how many times `get_schema` performs a full
+/// metadata collection scan (cache miss). Useful for regression tests asserting
+/// that matching `If-None-Match` requests return `304 Not Modified` with 0 full scans.
+pub async fn with_schema_full_scan_counter<F, Fut, T>(f: F) -> (T, usize)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = T>,
+{
+    SCHEMA_FULL_SCAN_COUNT
+        .scope(Cell::new(0), async move {
+            let res = f().await;
+            let count = SCHEMA_FULL_SCAN_COUNT.with(|c| c.get());
+            (res, count)
+        })
+        .await
+}
 
 #[derive(Serialize)]
 pub struct HealthResponse {
@@ -111,105 +135,67 @@ fn etag_matches(if_none_match: Option<&HeaderValue>, current_etag: &str) -> bool
         .any(|candidate| candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == current_etag)
 }
 
+fn bson_fingerprint_part(val: Option<&Bson>) -> String {
+    match val {
+        Some(Bson::String(s)) => s.clone(),
+        Some(Bson::DateTime(dt)) => dt.timestamp_millis().to_string(),
+        Some(Bson::ObjectId(oid)) => oid.to_hex(),
+        Some(Bson::Int64(v)) => v.to_string(),
+        Some(Bson::Int32(v)) => v.to_string(),
+        _ => String::new(),
+    }
+}
+
+async fn collection_fingerprint(col: Collection<Document>) -> Result<(i64, String, String), AppError> {
+    let pipeline = vec![doc! {
+        "$group": {
+            "_id": Bson::Null,
+            "count": { "$sum": 1 },
+            "max_updated_at": { "$max": "$updated_at" },
+            "max_id": { "$max": "$_id" },
+        }
+    }];
+    let mut cur = col.aggregate(pipeline).await?;
+    if let Some(doc) = cur.try_next().await? {
+        let count = match doc.get("count") {
+            Some(Bson::Int64(v)) => *v,
+            Some(Bson::Int32(v)) => i64::from(*v),
+            _ => 0,
+        };
+        let max_updated_at = bson_fingerprint_part(doc.get("max_updated_at"));
+        let max_id = bson_fingerprint_part(doc.get("max_id"));
+        Ok((count, max_updated_at, max_id))
+    } else {
+        Ok((0, String::new(), String::new()))
+    }
+}
+
 pub async fn get_schema(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let mut districts = Vec::new();
-    let mut d_cur = state.db.districts_collection().find(doc! {}).await?;
-    while let Some(d) = d_cur.try_next().await? {
-        districts.push(d);
-    }
-    districts.sort_by(|a, b| a.code.cmp(&b.code));
+    let db = &state.db.database;
+    let (fp_d, fp_u, fp_b, fp_v, fp_s, fp_c) = tokio::try_join!(
+        collection_fingerprint(db.collection::<Document>("districts")),
+        collection_fingerprint(db.collection::<Document>("unions")),
+        collection_fingerprint(db.collection::<Document>("bmcs")),
+        collection_fingerprint(db.collection::<Document>("villages")),
+        collection_fingerprint(db.collection::<Document>("milk_societies")),
+        collection_fingerprint(db.collection::<Document>("custom_schemes")),
+    )?;
 
-    let mut unions = Vec::new();
-    let mut u_cur = state.db.unions_collection().find(doc! {}).await?;
-    while let Some(u) = u_cur.try_next().await? {
-        unions.push(u);
-    }
-    unions.sort_by(|a, b| a.code.cmp(&b.code));
-
-    let mut bmcs = Vec::new();
-    let mut b_cur = state.db.bmcs_collection().find(doc! {}).await?;
-    while let Some(b) = b_cur.try_next().await? {
-        bmcs.push(b);
-    }
-    bmcs.sort_by(|a, b| a.code.cmp(&b.code));
-
-    let mut villages: Vec<SchemaVillageItem> = Vec::new();
-    let mut v_cur = state.db.villages_collection().find(doc! {}).await?;
-    while let Some(v) = v_cur.try_next().await? {
-        villages.push(SchemaVillageItem {
-            id: v.id,
-            name: v.name,
-            tamil_name: v.tamil_name,
-            society_code: v.society_code,
-            district: v.district,
-            district_code: v.district_code,
-            union_code: v.union_code,
-            bmc_code: v.bmc_code,
-            default_username: v.default_username,
-        });
-    }
-    if villages.is_empty() {
-        villages = VILLAGES
-            .iter()
-            .map(|v| SchemaVillageItem {
-                id: v.id.to_string(),
-                name: v.name.to_string(),
-                tamil_name: v.tamil_name.to_string(),
-                society_code: v.society_code.to_string(),
-                district: v.district.to_string(),
-                district_code: v.district_code.to_string(),
-                union_code: v.union_code.to_string(),
-                bmc_code: v.bmc_code.to_string(),
-                default_username: v.default_username.to_string(),
-            })
-            .collect();
-    }
-    villages.sort_by(|a, b| a.id.cmp(&b.id));
-    let _ = std::marker::PhantomData::<VillageDoc>;
-
-    let mut milk_societies: Vec<SchemaSocietyItem> = Vec::new();
-    let mut s_cur = state.db.milk_societies_collection().find(doc! {}).await?;
-    while let Some(s) = s_cur.try_next().await? {
-        let _: &MilkSocietyDoc = &s;
-        milk_societies.push(SchemaSocietyItem {
-            society_id: s.society_id,
-            code: s.code,
-            name: s.name,
-            tamil_name: s.tamil_name,
-            village_id: s.village_id,
-            village_name: s.village_name,
-            bmc_code: s.bmc_code,
-            union_code: s.union_code,
-            district_code: s.district_code,
-            active: s.active,
-        });
-    }
-    milk_societies.sort_by(|a, b| a.code.cmp(&b.code));
-
-    let mut custom_schemes = Vec::new();
-    let mut cs_cur = state.db.custom_schemes_collection().find(doc! {}).await?;
-    while let Some(cs) = cs_cur.try_next().await? {
-        custom_schemes.push(CustomSchemeDto::from(cs));
-    }
-    custom_schemes.sort_by(|a, b| a.code.cmp(&b.code));
-
-    let payload = SchemaResponse {
-        districts,
-        unions,
-        bmcs,
-        villages,
-        milk_societies,
-        core_columns: CORE_COLUMNS,
-        service_columns: SERVICE_COLUMNS,
-        custom_schemes,
-    };
-
-    let body_bytes = serde_json::to_vec(&payload)
-        .map_err(|err| AppError::Internal(format!("Failed to serialize schema response: {err}")))?;
-    let etag = format!("\"{}-{:016x}\"", body_bytes.len(), fnv1a_64(&body_bytes));
+    let fingerprint = format!(
+        "v1|cc:{}|sc:{}|d:{}:{}:{}|u:{}:{}:{}|b:{}:{}:{}|v:{}:{}:{}|s:{}:{}:{}|c:{}:{}:{}",
+        CORE_COLUMNS.len(),
+        SERVICE_COLUMNS.len(),
+        fp_d.0, fp_d.1, fp_d.2,
+        fp_u.0, fp_u.1, fp_u.2,
+        fp_b.0, fp_b.1, fp_b.2,
+        fp_v.0, fp_v.1, fp_v.2,
+        fp_s.0, fp_s.1, fp_s.2,
+        fp_c.0, fp_c.1, fp_c.2,
+    );
+    let etag = format!("\"schema-{:016x}\"", fnv1a_64(fingerprint.as_bytes()));
     let etag_header = HeaderValue::from_str(&etag)
         .map_err(|err| AppError::Internal(format!("Invalid ETag header value: {err}")))?;
 
@@ -225,6 +211,130 @@ pub async fn get_schema(
         )
             .into_response());
     }
+
+    let _ = SCHEMA_FULL_SCAN_COUNT.try_with(|c| c.set(c.get() + 1));
+
+    let load_districts = async {
+        let mut districts = Vec::new();
+        let mut d_cur = state.db.districts_collection().find(doc! {}).await?;
+        while let Some(d) = d_cur.try_next().await? {
+            districts.push(d);
+        }
+        districts.sort_by(|a, b| a.code.cmp(&b.code));
+        Ok::<_, AppError>(districts)
+    };
+
+    let load_unions = async {
+        let mut unions = Vec::new();
+        let mut u_cur = state.db.unions_collection().find(doc! {}).await?;
+        while let Some(u) = u_cur.try_next().await? {
+            unions.push(u);
+        }
+        unions.sort_by(|a, b| a.code.cmp(&b.code));
+        Ok::<_, AppError>(unions)
+    };
+
+    let load_bmcs = async {
+        let mut bmcs = Vec::new();
+        let mut b_cur = state.db.bmcs_collection().find(doc! {}).await?;
+        while let Some(b) = b_cur.try_next().await? {
+            bmcs.push(b);
+        }
+        bmcs.sort_by(|a, b| a.code.cmp(&b.code));
+        Ok::<_, AppError>(bmcs)
+    };
+
+    let load_villages = async {
+        let mut villages: Vec<SchemaVillageItem> = Vec::new();
+        let mut v_cur = state.db.villages_collection().find(doc! {}).await?;
+        while let Some(v) = v_cur.try_next().await? {
+            let _: &VillageDoc = &v;
+            villages.push(SchemaVillageItem {
+                id: v.id,
+                name: v.name,
+                tamil_name: v.tamil_name,
+                society_code: v.society_code,
+                district: v.district,
+                district_code: v.district_code,
+                union_code: v.union_code,
+                bmc_code: v.bmc_code,
+                default_username: v.default_username,
+            });
+        }
+        if villages.is_empty() {
+            villages = VILLAGES
+                .iter()
+                .map(|v| SchemaVillageItem {
+                    id: v.id.to_string(),
+                    name: v.name.to_string(),
+                    tamil_name: v.tamil_name.to_string(),
+                    society_code: v.society_code.to_string(),
+                    district: v.district.to_string(),
+                    district_code: v.district_code.to_string(),
+                    union_code: v.union_code.to_string(),
+                    bmc_code: v.bmc_code.to_string(),
+                    default_username: v.default_username.to_string(),
+                })
+                .collect();
+        }
+        villages.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok::<_, AppError>(villages)
+    };
+
+    let load_milk_societies = async {
+        let mut milk_societies: Vec<SchemaSocietyItem> = Vec::new();
+        let mut s_cur = state.db.milk_societies_collection().find(doc! {}).await?;
+        while let Some(s) = s_cur.try_next().await? {
+            let _: &MilkSocietyDoc = &s;
+            milk_societies.push(SchemaSocietyItem {
+                society_id: s.society_id,
+                code: s.code,
+                name: s.name,
+                tamil_name: s.tamil_name,
+                village_id: s.village_id,
+                village_name: s.village_name,
+                bmc_code: s.bmc_code,
+                union_code: s.union_code,
+                district_code: s.district_code,
+                active: s.active,
+            });
+        }
+        milk_societies.sort_by(|a, b| a.code.cmp(&b.code));
+        Ok::<_, AppError>(milk_societies)
+    };
+
+    let load_custom_schemes = async {
+        let mut custom_schemes = Vec::new();
+        let mut cs_cur = state.db.custom_schemes_collection().find(doc! {}).await?;
+        while let Some(cs) = cs_cur.try_next().await? {
+            custom_schemes.push(CustomSchemeDto::from(cs));
+        }
+        custom_schemes.sort_by(|a, b| a.code.cmp(&b.code));
+        Ok::<_, AppError>(custom_schemes)
+    };
+
+    let (districts, unions, bmcs, villages, milk_societies, custom_schemes) = tokio::try_join!(
+        load_districts,
+        load_unions,
+        load_bmcs,
+        load_villages,
+        load_milk_societies,
+        load_custom_schemes,
+    )?;
+
+    let payload = SchemaResponse {
+        districts,
+        unions,
+        bmcs,
+        villages,
+        milk_societies,
+        core_columns: CORE_COLUMNS,
+        service_columns: SERVICE_COLUMNS,
+        custom_schemes,
+    };
+
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|err| AppError::Internal(format!("Failed to serialize schema response: {err}")))?;
 
     Ok((
         StatusCode::OK,

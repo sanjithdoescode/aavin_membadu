@@ -340,7 +340,7 @@ fn sort_records(records: &mut [MemberRecordDto], sort_key: &str, desc: bool) {
     });
 }
 
-const MULTI_VILLAGE_CONCURRENCY: usize = 8;
+pub(crate) const MULTI_VILLAGE_CONCURRENCY: usize = 8;
 const IMPORT_PREVIEW_IN_CHUNK_SIZE: usize = 5_000;
 
 fn escape_regex(input: &str) -> String {
@@ -357,7 +357,7 @@ fn escape_regex(input: &str) -> String {
     escaped
 }
 
-fn bson_i64(doc: &Document, key: &str) -> i64 {
+pub(crate) fn bson_i64(doc: &Document, key: &str) -> i64 {
     match doc.get(key) {
         Some(Bson::Int64(v)) => *v,
         Some(Bson::Int32(v)) => i64::from(*v),
@@ -366,7 +366,7 @@ fn bson_i64(doc: &Document, key: &str) -> i64 {
     }
 }
 
-fn bson_u64(doc: &Document, key: &str) -> u64 {
+pub(crate) fn bson_u64(doc: &Document, key: &str) -> u64 {
     match doc.get(key) {
         Some(Bson::Int64(v)) => (*v).max(0) as u64,
         Some(Bson::Int32(v)) => (*v).max(0) as u64,
@@ -375,7 +375,7 @@ fn bson_u64(doc: &Document, key: &str) -> u64 {
     }
 }
 
-fn bson_f64(doc: &Document, key: &str) -> f64 {
+pub(crate) fn bson_f64(doc: &Document, key: &str) -> f64 {
     match doc.get(key) {
         Some(Bson::Double(v)) => *v,
         Some(Bson::Int64(v)) => *v as f64,
@@ -385,7 +385,7 @@ fn bson_f64(doc: &Document, key: &str) -> f64 {
 }
 
 /// MongoDB aggregation expression matching `count_received_services` / `normalize_services_with_custom`.
-fn services_count_expr() -> Document {
+pub(crate) fn services_count_expr() -> Document {
     doc! {
         "$size": {
             "$filter": {
@@ -407,7 +407,7 @@ fn services_count_expr() -> Document {
     }
 }
 
-fn is_safe_dot_key(key: &str) -> bool {
+pub(crate) fn is_safe_dot_key(key: &str) -> bool {
     !key.is_empty() && !key.contains('.') && !key.starts_with('$')
 }
 
