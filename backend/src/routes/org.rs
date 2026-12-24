@@ -6,14 +6,15 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use futures_util::TryStreamExt;
-use mongodb::bson::{doc, oid::ObjectId};
+use futures_util::{stream, StreamExt, TryStreamExt};
+use mongodb::bson::{doc, oid::ObjectId, Document};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::AuthUser,
     error::AppError,
-    models::{BmcDoc, DistrictDoc, MemberRecordDto, MilkSocietyDoc, UnionDoc, VillageDoc},
+    models::{BmcDoc, DistrictDoc, MilkSocietyDoc, UnionDoc, VillageDoc},
+    routes::records::{bson_f64, bson_u64, services_count_expr, MULTI_VILLAGE_CONCURRENCY},
     schema::{slugify_key, validate_slug_id},
     AppState,
 };
@@ -112,24 +113,111 @@ async fn load_all_villages(state: &AppState) -> Result<Vec<VillageDoc>, AppError
 async fn compute_society_stats(
     state: &AppState,
     village_ids: &[String],
+    society_filter: Option<&str>,
 ) -> Result<BTreeMap<String, (usize, f64, u64, u64, usize)>, AppError> {
+    let mut base_pipeline = Vec::with_capacity(2);
+    if let Some(sf) = society_filter {
+        base_pipeline.push(doc! { "$match": { "society_id": sf } });
+    }
+    base_pipeline.push(doc! {
+        "$group": {
+            "_id": { "$ifNull": ["$society_id", ""] },
+            "members": { "$sum": 1 },
+            "total_milk": { "$sum": "$milk_quantity_liters" },
+            "in_milk": { "$sum": "$milch_animals_in_milk" },
+            "dry": { "$sum": "$milch_animals_dry" },
+            "services_count": { "$sum": services_count_expr() },
+        }
+    });
+
+    let per_village: Vec<Vec<Document>> = stream::iter(village_ids.iter().cloned())
+        .map(|vid| {
+            let db = state.db.database.clone();
+            let pipeline = base_pipeline.clone();
+            async move {
+                let col = db.collection::<Document>(&format!("records_{vid}"));
+                let mut cur = col.aggregate(pipeline).await?;
+                let mut rows = Vec::new();
+                while let Some(doc) = cur.try_next().await? {
+                    rows.push(doc);
+                }
+                Ok::<_, AppError>(rows)
+            }
+        })
+        .buffered(MULTI_VILLAGE_CONCURRENCY)
+        .try_collect()
+        .await?;
+
     let mut stats: BTreeMap<String, (usize, f64, u64, u64, usize)> = BTreeMap::new();
-    for vid in village_ids {
-        let col = state.db.records_collection(vid);
-        let mut cur = col.find(doc! {}).await?;
-        while let Some(doc) = cur.try_next().await? {
-            let dto = MemberRecordDto::from(doc);
-            let entry = stats
-                .entry(dto.society_id.clone())
-                .or_insert((0, 0.0, 0, 0, 0));
-            entry.0 += 1;
-            entry.1 += dto.milk_quantity_liters;
-            entry.2 += dto.milch_animals_in_milk as u64;
-            entry.3 += dto.milch_animals_dry as u64;
-            entry.4 += dto.services_count;
+    for rows in per_village {
+        for row in rows {
+            let sid = row.get_str("_id").unwrap_or_default().to_string();
+            let entry = stats.entry(sid).or_insert((0, 0.0, 0, 0, 0));
+            entry.0 += bson_u64(&row, "members") as usize;
+            entry.1 += bson_f64(&row, "total_milk");
+            entry.2 += bson_u64(&row, "in_milk");
+            entry.3 += bson_u64(&row, "dry");
+            entry.4 += bson_u64(&row, "services_count") as usize;
         }
     }
     Ok(stats)
+}
+
+async fn load_scoped_milk_societies(
+    state: &AppState,
+    scoped_village_ids: &[String],
+    auth: &AuthUser,
+) -> Result<Vec<MilkSocietyDoc>, AppError> {
+    if scoped_village_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut filter = Document::new();
+    if scoped_village_ids.len() == 1 {
+        filter.insert("village_id", &scoped_village_ids[0]);
+    } else {
+        filter.insert("village_id", doc! { "$in": scoped_village_ids });
+    }
+    if auth.is_society_user() {
+        let Some(sid) = auth.society_id.as_deref() else {
+            return Ok(Vec::new());
+        };
+        filter.insert("society_id", sid);
+    }
+
+    let mut societies = Vec::new();
+    let mut s_cur = state.db.milk_societies_collection().find(filter).await?;
+    while let Some(s) = s_cur.try_next().await? {
+        societies.push(s);
+    }
+    societies.sort_by(|a, b| a.village_id.cmp(&b.village_id).then(a.code.cmp(&b.code)));
+    Ok(societies)
+}
+
+async fn load_all_bmcs(state: &AppState) -> Result<Vec<BmcDoc>, AppError> {
+    let mut bmcs = Vec::new();
+    let mut b_cur = state.db.bmcs_collection().find(doc! {}).await?;
+    while let Some(b) = b_cur.try_next().await? {
+        bmcs.push(b);
+    }
+    Ok(bmcs)
+}
+
+async fn load_all_unions(state: &AppState) -> Result<Vec<UnionDoc>, AppError> {
+    let mut unions = Vec::new();
+    let mut u_cur = state.db.unions_collection().find(doc! {}).await?;
+    while let Some(u) = u_cur.try_next().await? {
+        unions.push(u);
+    }
+    Ok(unions)
+}
+
+async fn load_all_districts(state: &AppState) -> Result<Vec<DistrictDoc>, AppError> {
+    let mut districts = Vec::new();
+    let mut d_cur = state.db.districts_collection().find(doc! {}).await?;
+    while let Some(d) = d_cur.try_next().await? {
+        districts.push(d);
+    }
+    Ok(districts)
 }
 
 pub async fn get_hierarchy(
@@ -139,21 +227,19 @@ pub async fn get_hierarchy(
     let all_villages = load_all_villages(&state).await?;
     let all_village_ids: Vec<String> = all_villages.iter().map(|v| v.id.clone()).collect();
     let scoped_village_ids = auth.resolve_scope_villages(None, &all_village_ids)?;
+    let society_filter = if auth.is_society_user() {
+        auth.society_id.as_deref()
+    } else {
+        None
+    };
 
-    let soc_stats = compute_society_stats(&state, &scoped_village_ids).await?;
-
-    let mut societies_raw = Vec::new();
-    let mut s_cur = state.db.milk_societies_collection().find(doc! {}).await?;
-    while let Some(s) = s_cur.try_next().await? {
-        if !auth.is_admin() && s.village_id != auth.village_id {
-            continue;
-        }
-        if auth.is_society_user() && auth.society_id.as_deref() != Some(s.society_id.as_str()) {
-            continue;
-        }
-        societies_raw.push(s);
-    }
-    societies_raw.sort_by(|a, b| a.village_id.cmp(&b.village_id).then(a.code.cmp(&b.code)));
+    let (soc_stats, societies_raw, bmcs_raw, unions_raw, districts_raw) = tokio::try_join!(
+        compute_society_stats(&state, &scoped_village_ids, society_filter),
+        load_scoped_milk_societies(&state, &scoped_village_ids, &auth),
+        load_all_bmcs(&state),
+        load_all_unions(&state),
+        load_all_districts(&state),
+    )?;
 
     let milk_societies: Vec<MilkSocietyDto> = societies_raw
         .into_iter()
@@ -209,11 +295,6 @@ pub async fn get_hierarchy(
         })
         .collect();
 
-    let mut bmcs_raw = Vec::new();
-    let mut b_cur = state.db.bmcs_collection().find(doc! {}).await?;
-    while let Some(b) = b_cur.try_next().await? {
-        bmcs_raw.push(b);
-    }
     let bmcs: Vec<BmcDto> = bmcs_raw
         .into_iter()
         .map(|b| {
@@ -231,11 +312,6 @@ pub async fn get_hierarchy(
         })
         .collect();
 
-    let mut unions_raw = Vec::new();
-    let mut u_cur = state.db.unions_collection().find(doc! {}).await?;
-    while let Some(u) = u_cur.try_next().await? {
-        unions_raw.push(u);
-    }
     let unions: Vec<UnionDto> = unions_raw
         .into_iter()
         .map(|u| {
@@ -252,11 +328,6 @@ pub async fn get_hierarchy(
         })
         .collect();
 
-    let mut districts_raw = Vec::new();
-    let mut d_cur = state.db.districts_collection().find(doc! {}).await?;
-    while let Some(d) = d_cur.try_next().await? {
-        districts_raw.push(d);
-    }
     let districts: Vec<DistrictDto> = districts_raw
         .into_iter()
         .map(|d| {
@@ -578,41 +649,44 @@ pub async fn list_societies(
     let all_villages = load_all_villages(&state).await?;
     let all_ids: Vec<String> = all_villages.iter().map(|v| v.id.clone()).collect();
     let scoped = auth.resolve_scope_villages(query.village_id.as_deref(), &all_ids)?;
-    let soc_stats = compute_society_stats(&state, &scoped).await?;
+    let society_filter = if auth.is_society_user() {
+        auth.society_id.as_deref()
+    } else {
+        None
+    };
 
-    let mut cur = state.db.milk_societies_collection().find(doc! {}).await?;
-    let mut items = Vec::new();
-    while let Some(s) = cur.try_next().await? {
-        if !scoped.contains(&s.village_id) {
-            continue;
-        }
-        if auth.is_society_user() && auth.society_id.as_deref() != Some(s.society_id.as_str()) {
-            continue;
-        }
-        let (members, milk, im, dry, svcs) = soc_stats
-            .get(&s.society_id)
-            .copied()
-            .unwrap_or((0, 0.0, 0, 0, 0));
-        items.push(MilkSocietyDto {
-            id: s.id.to_hex(),
-            society_id: s.society_id,
-            code: s.code,
-            name: s.name,
-            tamil_name: s.tamil_name,
-            village_id: s.village_id,
-            village_name: s.village_name,
-            bmc_code: s.bmc_code,
-            union_code: s.union_code,
-            district_code: s.district_code,
-            active: s.active,
-            members_count: members,
-            total_milk_liters: (milk * 100.0).round() / 100.0,
-            in_milk_animals: im,
-            dry_animals: dry,
-            services_availed: svcs,
-        });
-    }
-    items.sort_by(|a, b| a.village_id.cmp(&b.village_id).then(a.code.cmp(&b.code)));
+    let (soc_stats, societies_raw) = tokio::try_join!(
+        compute_society_stats(&state, &scoped, society_filter),
+        load_scoped_milk_societies(&state, &scoped, &auth),
+    )?;
+
+    let items: Vec<MilkSocietyDto> = societies_raw
+        .into_iter()
+        .map(|s| {
+            let (members, milk, im, dry, svcs) = soc_stats
+                .get(&s.society_id)
+                .copied()
+                .unwrap_or((0, 0.0, 0, 0, 0));
+            MilkSocietyDto {
+                id: s.id.to_hex(),
+                society_id: s.society_id,
+                code: s.code,
+                name: s.name,
+                tamil_name: s.tamil_name,
+                village_id: s.village_id,
+                village_name: s.village_name,
+                bmc_code: s.bmc_code,
+                union_code: s.union_code,
+                district_code: s.district_code,
+                active: s.active,
+                members_count: members,
+                total_milk_liters: (milk * 100.0).round() / 100.0,
+                in_milk_animals: im,
+                dry_animals: dry,
+                services_availed: svcs,
+            }
+        })
+        .collect();
     Ok(Json(items))
 }
 
