@@ -351,6 +351,7 @@ export function App() {
   }, []);
 
   const isRecordsTableView = view === "records" || view in VIEW_CATEGORY_MAP;
+  const activeCategory = VIEW_CATEGORY_MAP[view];
 
   const activeFilterParams = useMemo(() => {
     const effectiveVillage = isAdmin ? villageFilter : user?.village_id ?? "all";
@@ -360,11 +361,12 @@ export function App() {
       society_id: effectiveSociety,
       search: debouncedSearch,
       service: serviceFilter,
-      category: VIEW_CATEGORY_MAP[view],
+      category: activeCategory,
       source_sheet: sheetFilter,
       tab,
     };
   }, [
+    activeCategory,
     debouncedSearch,
     isAdmin,
     isSocietyUser,
@@ -374,7 +376,6 @@ export function App() {
     tab,
     user?.society_id,
     user?.village_id,
-    view,
     villageFilter,
   ]);
 
@@ -409,6 +410,7 @@ export function App() {
       showToast(err instanceof Error ? err.message : "Failed to load records");
     } finally {
       if (recordsAbortRef.current === controller) {
+        recordsAbortRef.current = null;
         setLoadingRecords(false);
       }
     }
@@ -439,7 +441,7 @@ export function App() {
   }, [isAdmin, isSocietyUser, showToast, societyFilter, user, villageFilter]);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || !isRecordsTableView) return;
     let cancelled = false;
     void Promise.resolve().then(() => {
       if (!cancelled) void refreshRecords();
@@ -448,7 +450,7 @@ export function App() {
       cancelled = true;
       recordsAbortRef.current?.abort();
     };
-  }, [refreshRecords, user]);
+  }, [isRecordsTableView, refreshRecords, user]);
 
   useEffect(() => {
     if (!user || view !== "analytics") return;
@@ -1138,8 +1140,11 @@ export function App() {
             editingRecord={null}
             onSaved={(saved, addAnother) => {
               showToast(`Saved ${saved.member_name} (#${saved.sl_no})`);
-              void refreshRecords();
-              if (!addAnother) setView("records");
+              if (addAnother) {
+                void refreshRecords();
+              } else {
+                setView("records");
+              }
             }}
             onCancel={() => setView("records")}
           />
