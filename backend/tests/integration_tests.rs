@@ -2213,3 +2213,284 @@ async fn test_analytics_org_and_schema_parity_edge_cases_and_regression() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_export_filter_sort_pushdown_ids_and_ordering() {
+    with_test_app(5, |ctx| async move {
+        let admin_pass = admin_seed_password();
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_pass).await;
+
+        let (_, _, schema) = send_json(&ctx.app, Method::GET, "/api/schema", None, None).await;
+        let societies = schema["milk_societies"].as_array().unwrap();
+        let melur_soc_id = societies
+            .iter()
+            .find(|s| s["village_id"] == "melur")
+            .expect("melur society")
+            ["society_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let thm_soc_id = societies
+            .iter()
+            .find(|s| s["village_id"] == "thirumanagalam")
+            .expect("thirumanagalam society")
+            ["society_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let sheet = "EXPORT_PUSHDOWN_SHEET";
+        let insert_rec = |village_id: &'static str,
+                          society_id: String,
+                          sl_no: i64,
+                          member_number: &'static str,
+                          member_name: &'static str,
+                          milk: f64,
+                          services: Value| {
+            let app = ctx.app.clone();
+            let token = admin_token.clone();
+            async move {
+                let (st, _, body) = send_json(
+                    &app,
+                    Method::POST,
+                    "/api/records",
+                    Some(&token),
+                    Some(json!({
+                        "village_id": village_id,
+                        "society_id": society_id,
+                        "sl_no": sl_no,
+                        "member_number": member_number,
+                        "member_name": member_name,
+                        "milk_quantity_liters": milk,
+                        "milch_animals_in_milk": 2,
+                        "milch_animals_dry": 0,
+                        "services": services,
+                        "source_sheet": sheet
+                    })),
+                )
+                .await;
+                assert_eq!(st, StatusCode::CREATED, "insert {member_number}: {body}");
+                body["id"].as_str().expect("record id").to_string()
+            }
+        };
+
+        // Insert intentionally out of (village_id, sl_no) order to verify MongoDB sort + village ordering.
+        let id_thm_20 = insert_rec(
+            "thirumanagalam",
+            thm_soc_id.clone(),
+            9020,
+            "EXP-THM-20",
+            "Exp Thm Twenty",
+            120.0,
+            json!({ "cattle_feed": { "received": true, "detail": "50kg" } }),
+        )
+        .await;
+        let id_thm_10 = insert_rec(
+            "thirumanagalam",
+            thm_soc_id.clone(),
+            9010,
+            "EXP-THM-10",
+            "Exp Thm Ten",
+            40.0,
+            json!({ "mineral_mixture": { "received": true } }),
+        )
+        .await;
+        let id_mlr_30 = insert_rec(
+            "melur",
+            melur_soc_id.clone(),
+            9030,
+            "EXP-MLR-30",
+            "Exp Mlr Thirty",
+            95.0,
+            json!({ "cattle_feed": { "received": true, "detail": "25kg" } }),
+        )
+        .await;
+        let _id_mlr_05 = insert_rec(
+            "melur",
+            melur_soc_id.clone(),
+            9005,
+            "EXP-MLR-05",
+            "Exp Mlr Five",
+            85.0,
+            json!({ "mineral_mixture": { "received": true } }),
+        )
+        .await;
+
+        let parse_csv_member_numbers = |bytes: &[u8]| -> Vec<String> {
+            assert!(bytes.starts_with(b"\xEF\xBB\xBF"), "CSV must start with UTF-8 BOM");
+            let mut rdr = csv::Reader::from_reader(&bytes[3..]);
+            rdr.records()
+                .map(|r| r.expect("valid csv row")[1].to_string())
+                .collect()
+        };
+
+        // 1. Multi-village filtered export: preserves (village_id, sl_no) ascending order
+        //    and only normalizes the 4 matched records (not all seeded records across villages).
+        let uri_all = format!("/api/records/export/csv?village_id=all&source_sheet={sheet}");
+        let ((st, headers, bytes), norm_count) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_raw(&ctx.app, Method::GET, &uri_all, Some(&admin_token), None, Vec::new())
+            })
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            headers["content-disposition"]
+                .to_str()
+                .unwrap()
+                .contains("aavin-membadu-madurai-union.csv")
+        );
+        assert_eq!(norm_count, 4, "should only normalize 4 matched records");
+        assert_eq!(
+            parse_csv_member_numbers(&bytes),
+            vec!["EXP-MLR-05", "EXP-MLR-30", "EXP-THM-10", "EXP-THM-20"]
+        );
+
+        // 2. Compound filters across CSV, XLSX, and PDF only normalize matched rows (2 rows).
+        let compound_qs =
+            format!("village_id=all&source_sheet={sheet}&tab=high_yield&service=cattle_feed");
+        let uri_csv = format!("/api/records/export/csv?{compound_qs}");
+        let uri_xlsx = format!("/api/records/export/xlsx?{compound_qs}");
+        let uri_pdf = format!("/api/records/export/pdf?{compound_qs}");
+
+        let ((csv_st, _, csv_bytes), csv_norms) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_raw(&ctx.app, Method::GET, &uri_csv, Some(&admin_token), None, Vec::new())
+            })
+            .await;
+        assert_eq!(csv_st, StatusCode::OK);
+        assert_eq!(csv_norms, 2);
+        assert_eq!(
+            parse_csv_member_numbers(&csv_bytes),
+            vec!["EXP-MLR-30", "EXP-THM-20"]
+        );
+
+        let ((xlsx_st, _, xlsx_bytes), xlsx_norms) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_raw(&ctx.app, Method::GET, &uri_xlsx, Some(&admin_token), None, Vec::new())
+            })
+            .await;
+        assert_eq!(xlsx_st, StatusCode::OK);
+        assert_eq!(xlsx_norms, 2);
+        let mut wb = open_workbook_auto_from_rs(Cursor::new(xlsx_bytes)).unwrap();
+        let sheet_name = wb.sheet_names()[0].clone();
+        let range = wb.worksheet_range(&sheet_name).unwrap();
+        let xlsx_members: Vec<String> = range
+            .rows()
+            .skip(2)
+            .map(|row| row[1].to_string())
+            .collect();
+        assert_eq!(xlsx_members, vec!["EXP-MLR-30", "EXP-THM-20"]);
+
+        let ((pdf_st, _, pdf_bytes), pdf_norms) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_raw(&ctx.app, Method::GET, &uri_pdf, Some(&admin_token), None, Vec::new())
+            })
+            .await;
+        assert_eq!(pdf_st, StatusCode::OK);
+        assert_eq!(pdf_norms, 2);
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_text.starts_with("%PDF-"));
+        assert!(pdf_text.trim_end().ends_with("%%EOF"));
+
+        // 3. query.ids edge cases:
+        // 3a. Valid + invalid mixed tokens, reverse order in query, whitespace around commas.
+        let uri_ids = format!(
+            "/api/records/export/csv?village_id=all&ids=%20{id_thm_20}%20,not-an-oid,%20{id_mlr_30}%20"
+        );
+        let ((ids_st, _, ids_bytes), ids_norms) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_raw(&ctx.app, Method::GET, &uri_ids, Some(&admin_token), None, Vec::new())
+            })
+            .await;
+        assert_eq!(ids_st, StatusCode::OK);
+        assert_eq!(ids_norms, 2);
+        assert_eq!(
+            parse_csv_member_numbers(&ids_bytes),
+            vec!["EXP-MLR-30", "EXP-THM-20"]
+        );
+
+        // 3b. Combined ids + other filter ($and intersection).
+        let uri_and = format!(
+            "/api/records/export/csv?village_id=all&ids={id_thm_20},{id_thm_10}&tab=high_yield"
+        );
+        let ((and_st, _, and_bytes), and_norms) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_raw(&ctx.app, Method::GET, &uri_and, Some(&admin_token), None, Vec::new())
+            })
+            .await;
+        assert_eq!(and_st, StatusCode::OK);
+        assert_eq!(and_norms, 1);
+        assert_eq!(parse_csv_member_numbers(&and_bytes), vec!["EXP-THM-20"]);
+
+        // 3c. All-invalid ids -> short-circuit empty export with 0 normalizations.
+        let ((bad_st, _, bad_bytes), bad_norms) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_raw(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/records/export/csv?village_id=all&ids=invalid-one,invalid-two",
+                    Some(&admin_token),
+                    None,
+                    Vec::new(),
+                )
+            })
+            .await;
+        assert_eq!(bad_st, StatusCode::OK);
+        assert_eq!(bad_norms, 0);
+        assert!(parse_csv_member_numbers(&bad_bytes).is_empty());
+
+        // 3d. Empty / whitespace-only ids -> omit _id filter and export full filtered scope.
+        let uri_ws = format!(
+            "/api/records/export/csv?village_id=all&ids=%20,%20&source_sheet={sheet}"
+        );
+        let ((ws_st, _, ws_bytes), ws_norms) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_raw(&ctx.app, Method::GET, &uri_ws, Some(&admin_token), None, Vec::new())
+            })
+            .await;
+        assert_eq!(ws_st, StatusCode::OK);
+        assert_eq!(ws_norms, 4);
+        assert_eq!(
+            parse_csv_member_numbers(&ws_bytes),
+            vec!["EXP-MLR-05", "EXP-MLR-30", "EXP-THM-10", "EXP-THM-20"]
+        );
+
+        // 4. Single-village and society scope_slug naming preserved.
+        let uri_vil = format!("/api/records/export/csv?village_id=melur&source_sheet={sheet}");
+        let ((vil_st, vil_headers, vil_bytes), vil_norms) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_raw(&ctx.app, Method::GET, &uri_vil, Some(&admin_token), None, Vec::new())
+            })
+            .await;
+        assert_eq!(vil_st, StatusCode::OK);
+        assert_eq!(vil_norms, 2);
+        assert!(
+            vil_headers["content-disposition"]
+                .to_str()
+                .unwrap()
+                .contains("aavin-membadu-melur.csv")
+        );
+        assert_eq!(
+            parse_csv_member_numbers(&vil_bytes),
+            vec!["EXP-MLR-05", "EXP-MLR-30"]
+        );
+
+        let uri_soc = format!(
+            "/api/records/export/csv?village_id=melur&society_id={melur_soc_id}&source_sheet={sheet}"
+        );
+        let ((soc_st, soc_headers, _), soc_norms) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_raw(&ctx.app, Method::GET, &uri_soc, Some(&admin_token), None, Vec::new())
+            })
+            .await;
+        assert_eq!(soc_st, StatusCode::OK);
+        assert_eq!(soc_norms, 2);
+        assert!(
+            soc_headers["content-disposition"]
+                .to_str()
+                .unwrap()
+                .contains(&format!("aavin-membadu-{melur_soc_id}.csv"))
+        );
+    })
+    .await;
+}
