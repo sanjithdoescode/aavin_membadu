@@ -30,6 +30,7 @@ fn admin_seed_password() -> String {
 
 struct TestCtx {
     app: Router,
+    db: aavin_membadu_backend::db::Db,
 }
 
 async fn with_test_app<F, Fut>(login_max_attempts: u32, f: F)
@@ -59,9 +60,12 @@ where
     let app = build_router(state.clone());
 
     let drop_db = state.db.database.clone();
-    let res = AssertUnwindSafe(f(TestCtx { app }))
-        .catch_unwind()
-        .await;
+    let res = AssertUnwindSafe(f(TestCtx {
+        app,
+        db: state.db.clone(),
+    }))
+    .catch_unwind()
+    .await;
 
     let _ = drop_db.drop().await;
     if let Err(err) = res {
@@ -1038,6 +1042,489 @@ async fn test_schema_etag_and_conditional_304() {
             .await
             .expect("router oneshot call failed");
         assert_eq!(res_200.status(), StatusCode::OK);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_list_records_parity_filters_sorts_and_roles() {
+    with_test_app(10, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // Create a zero-record society under thirumanagalam to verify zero-record societies
+        // are always preserved in summary.societies.
+        let (soc_st, _, empty_soc_body) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/org/societies",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": "thirumanagalam",
+                "code": "THM-ZERO",
+                "name": "Zero Record Society",
+                "tamil_name": "பூஜ்யம் சங்கம்"
+            })),
+        )
+        .await;
+        assert_eq!(soc_st, StatusCode::CREATED, "create zero-record society: {empty_soc_body}");
+        let empty_soc_id = empty_soc_body["society_id"].as_str().unwrap().to_string();
+
+        // Create a custom scheme in a unique category so category filtering tests both core & custom.
+        let (cs_st, _, cs_body) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/schemes",
+            Some(&admin_token),
+            Some(json!({
+                "code": "CS-PAR",
+                "label": "Parity Solar Subsidy",
+                "tamil_label": "சோலார்",
+                "category": "ParityCategory",
+                "description": "Custom scheme for parity test"
+            })),
+        )
+        .await;
+        assert_eq!(cs_st, StatusCode::CREATED, "create custom scheme: {cs_body}");
+        let custom_key = cs_body["key"].as_str().unwrap().to_string();
+
+        // Fetch a society in thirumanagalam to create a record with regex metacharacters in
+        // remarks & service detail and >= 5 services (multi_service tab) + high yield.
+        let (_, _, init_res) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&limit=200",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        let thm_soc_id = init_res["summary"]["societies"][0]["society_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mut services_map = serde_json::Map::new();
+        for key in [
+            "clean_milk_production",
+            "mineral_mixture",
+            "cattle_feed",
+            "fodder_seeds",
+            "artificial_insemination",
+        ] {
+            services_map.insert(key.to_string(), json!({ "received": true }));
+        }
+        services_map.insert(
+            custom_key.clone(),
+            json!({ "received": true, "detail": "Bonus (100%)+[A-Z].*?^$" }),
+        );
+
+        let (cr_st, _, created_rec) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": "thirumanagalam",
+                "society_id": thm_soc_id,
+                "sl_no": 999,
+                "member_number": "THM-REGEX-999",
+                "member_name": "zZz Regex Member",
+                "milk_quantity_liters": 125.75,
+                "milch_animals_in_milk": 4,
+                "milch_animals_dry": 2,
+                "source_sheet": "ParitySheet",
+                "remarks": "Special [note]+(test)$1",
+                "services": Value::Object(services_map)
+            })),
+        )
+        .await;
+        assert_eq!(cr_st, StatusCode::CREATED, "create special record: {created_rec}");
+
+        // 1. Verify full scope summary is independent of active table filters and preserves zero-record society.
+        let (st_unfiltered, _, unfiltered) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&limit=200",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_unfiltered, StatusCode::OK);
+        let summary_unfiltered = &unfiltered["summary"];
+        assert!(
+            summary_unfiltered["societies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["society_id"] == empty_soc_id && s["records"] == 0),
+            "zero-record society must be preserved in summary.societies"
+        );
+
+        // Apply narrow table filters (society_id + tab + source_sheet + search with regex metacharacters)
+        let (st_filtered, _, filtered) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!(
+                "/api/records?village_id=thirumanagalam&society_id={thm_soc_id}&tab=multi_service&source_sheet=ParitySheet&category=ParityCategory&service={custom_key}&search=%5Bnote%5D%2B%28test%29%241"
+            ),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_filtered, StatusCode::OK, "filtered query failed: {filtered}");
+        assert_eq!(filtered["pagination"]["total_items"], 1);
+        assert_eq!(filtered["records"][0]["member_number"], "THM-REGEX-999");
+        // Summary MUST remain identical to unfiltered scope summary
+        assert_eq!(filtered["summary"], *summary_unfiltered);
+
+        // Search matching services.*.detail with regex metacharacters
+        let (st_detail, _, detail_res) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&search=%28100%25%29%2B%5BA-Z%5D.%2A%3F%5E%24",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_detail, StatusCode::OK);
+        assert_eq!(detail_res["pagination"]["total_items"], 1);
+        assert_eq!(detail_res["records"][0]["member_number"], "THM-REGEX-999");
+
+        // Search matching sl_no string
+        let (st_sl, _, sl_res) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&search=999",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_sl, StatusCode::OK);
+        assert!(
+            sl_res["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["member_number"] == "THM-REGEX-999")
+        );
+
+        // 2. Verify all sort keys (asc and desc) for both single-village and all-village admin queries.
+        for scope_param in ["village_id=thirumanagalam", "village_id=all"] {
+            for sort_key in [
+                "sl_no",
+                "name",
+                "member_number",
+                "society",
+                "milk",
+                "in_milk",
+                "dry",
+                "services",
+                "updated",
+            ] {
+                for order in ["asc", "desc"] {
+                    let uri = format!(
+                        "/api/records?{scope_param}&sort={sort_key}&order={order}&page=1&limit=200"
+                    );
+                    let (st, _, body) =
+                        send_json(&ctx.app, Method::GET, &uri, Some(&admin_token), None).await;
+                    assert_eq!(st, StatusCode::OK, "failed for {uri}: {body}");
+                    let recs = body["records"].as_array().unwrap();
+                    assert!(!recs.is_empty());
+
+                    let desc = order == "desc";
+                    for win in recs.windows(2) {
+                        let a = &win[0];
+                        let b = &win[1];
+                        let ord = match sort_key {
+                            "name" => a["member_name"]
+                                .as_str()
+                                .unwrap()
+                                .to_lowercase()
+                                .cmp(&b["member_name"].as_str().unwrap().to_lowercase()),
+                            "member_number" => a["member_number"]
+                                .as_str()
+                                .unwrap()
+                                .to_lowercase()
+                                .cmp(&b["member_number"].as_str().unwrap().to_lowercase()),
+                            "society" => a["society_name"]
+                                .as_str()
+                                .unwrap()
+                                .to_lowercase()
+                                .cmp(&b["society_name"].as_str().unwrap().to_lowercase())
+                                .then(
+                                    a["sl_no"]
+                                        .as_i64()
+                                        .unwrap()
+                                        .cmp(&b["sl_no"].as_i64().unwrap()),
+                                ),
+                            "milk" => a["milk_quantity_liters"]
+                                .as_f64()
+                                .unwrap()
+                                .partial_cmp(&b["milk_quantity_liters"].as_f64().unwrap())
+                                .unwrap_or(std::cmp::Ordering::Equal),
+                            "in_milk" => a["milch_animals_in_milk"]
+                                .as_u64()
+                                .unwrap()
+                                .cmp(&b["milch_animals_in_milk"].as_u64().unwrap()),
+                            "dry" => a["milch_animals_dry"]
+                                .as_u64()
+                                .unwrap()
+                                .cmp(&b["milch_animals_dry"].as_u64().unwrap()),
+                            "services" => a["services_count"]
+                                .as_u64()
+                                .unwrap()
+                                .cmp(&b["services_count"].as_u64().unwrap()),
+                            "updated" => a["updated_at"]
+                                .as_str()
+                                .unwrap()
+                                .cmp(b["updated_at"].as_str().unwrap()),
+                            _ => a["village_id"]
+                                .as_str()
+                                .unwrap()
+                                .cmp(b["village_id"].as_str().unwrap())
+                                .then(
+                                    a["sl_no"]
+                                        .as_i64()
+                                        .unwrap()
+                                        .cmp(&b["sl_no"].as_i64().unwrap()),
+                                ),
+                        };
+                        let directed = if desc { ord.reverse() } else { ord };
+                        assert_ne!(
+                            directed,
+                            std::cmp::Ordering::Greater,
+                            "sort order violated for {uri}: {:?} before {:?}",
+                            a,
+                            b
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Verify pagination clamping (page=999 clamps to last page and returns records)
+        let (st_clamp, _, clamped) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&page=999&limit=5",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_clamp, StatusCode::OK);
+        let total_pages = clamped["pagination"]["total_pages"].as_u64().unwrap();
+        assert_eq!(clamped["pagination"]["page"].as_u64().unwrap(), total_pages);
+        assert!(!clamped["records"].as_array().unwrap().is_empty());
+
+        // 4. Verify village_user and society_user roles preserve exact scope & summary rules
+        let (vu_token, _) = login_as(&ctx.app, "thirumanagalam", "Aavin@Thm2026").await;
+        let (st_vu, _, vu_res) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?tab=high_yield&limit=50",
+            Some(&vu_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_vu, StatusCode::OK);
+        assert_eq!(vu_res["summary"], *summary_unfiltered);
+        for rec in vu_res["records"].as_array().unwrap() {
+            assert!(rec["milk_quantity_liters"].as_f64().unwrap() >= 80.0);
+        }
+
+        // Create a society_user for thm_soc_id and verify summary is restricted to that society only
+        let (su_create_st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/users",
+            Some(&admin_token),
+            Some(json!({
+                "username": "parity_soc_op",
+                "password": "ParitySoc@2026",
+                "role": "society_user",
+                "village_id": "thirumanagalam",
+                "society_id": thm_soc_id
+            })),
+        )
+        .await;
+        assert_eq!(su_create_st, StatusCode::CREATED);
+        let (su_token, _) = login_as(&ctx.app, "parity_soc_op", "ParitySoc@2026").await;
+        let (st_su, _, su_res) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?tab=in_milk&limit=50",
+            Some(&su_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_su, StatusCode::OK);
+        assert_eq!(su_res["summary"]["societies"].as_array().unwrap().len(), 1);
+        assert_eq!(su_res["summary"]["societies"][0]["society_id"], thm_soc_id);
+        for rec in su_res["records"].as_array().unwrap() {
+            assert_eq!(rec["society_id"], thm_soc_id);
+            assert!(rec["milch_animals_in_milk"].as_u64().unwrap() > 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_import_preview_indexed_status_and_sl_no_parity() {
+    with_test_app(10, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // Grab existing records in thirumanagalam to know max(sl_no) and an existing member_number.
+        let (_, _, list_body) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&limit=200",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        let existing_member = list_body["records"][0]["member_number"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_next_sl = list_body["summary"]["next_sl_no"].as_i64().unwrap();
+
+        let csv_content = format!(
+            "Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry\n\
+             1,{existing_member},Existing Producer,55.5,2,1\n\
+             ,NEW-PARITY-001,New Producer One,40.0,1,0\n\
+             ,NEW-PARITY-002,New Producer Two,30.25,1,1\n"
+        );
+        let (ct, body) = build_multipart_body("file", "parity.csv", csv_content.as_bytes());
+        let (st, _, raw) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records/import/preview?village_id=thirumanagalam",
+            Some(&admin_token),
+            Some(&ct),
+            body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "import preview failed: {}", String::from_utf8_lossy(&raw));
+        let preview: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(preview["existing_count"], 1);
+        assert_eq!(preview["new_count"], 2);
+        let rows = preview["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["member_number"], existing_member);
+        assert_eq!(rows[0]["status"], "existing");
+        assert_eq!(rows[0]["sl_no"], 1);
+        assert_eq!(rows[1]["member_number"], "NEW-PARITY-001");
+        assert_eq!(rows[1]["status"], "new");
+        assert_eq!(rows[1]["sl_no"], expected_next_sl);
+        assert_eq!(rows[2]["member_number"], "NEW-PARITY-002");
+        assert_eq!(rows[2]["status"], "new");
+        assert_eq!(rows[2]["sl_no"], expected_next_sl + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_list_records_single_village_normalizes_at_most_limit_rows_and_has_indexes() {
+    with_test_app(10, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // Verify all 8 record indexes exist (5 original + 3 new compound/updated_at indexes).
+        let index_names = ctx
+            .db
+            .records_collection("thirumanagalam")
+            .list_index_names()
+            .await
+            .expect("list_index_names");
+        for expected in [
+            "member_number_1",
+            "sl_no_1",
+            "society_id_1",
+            "milk_quantity_liters_-1",
+            "source_sheet_1",
+            "society_id_1_sl_no_1",
+            "society_id_1_milk_quantity_liters_-1",
+            "updated_at_-1",
+        ] {
+            assert!(
+                index_names.iter().any(|n| n == expected),
+                "missing expected index '{expected}' in {index_names:?}"
+            );
+        }
+
+        // Insert 40 additional records into thirumanagalam so it has 50+ records total.
+        let (_, _, init_body) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&limit=1",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        let soc_id = init_body["summary"]["societies"][0]["society_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let start_sl = init_body["summary"]["next_sl_no"].as_i64().unwrap();
+
+        for i in 0..40 {
+            let (st, _, body) = send_json(
+                &ctx.app,
+                Method::POST,
+                "/api/records",
+                Some(&admin_token),
+                Some(json!({
+                    "village_id": "thirumanagalam",
+                    "society_id": soc_id,
+                    "sl_no": start_sl + i,
+                    "member_number": format!("NORM-TEST-{i:03}"),
+                    "member_name": format!("Norm Producer {i:03}"),
+                    "milk_quantity_liters": 20.0 + (i as f64),
+                    "milch_animals_in_milk": 1,
+                    "milch_animals_dry": 0
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "insert record {i}: {body}");
+        }
+
+        // Request limit=10 on a village with 52+ records and assert MemberRecordDto::from_doc
+        // was called at most 10 times (never once per scanned village document).
+        let ((st, _, body), norm_count) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_json(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/records?village_id=thirumanagalam&page=1&limit=10&sort=milk&order=desc",
+                    Some(&admin_token),
+                    None,
+                )
+            })
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["records"].as_array().unwrap().len(), 10);
+        assert!(body["summary"]["total_records"].as_u64().unwrap() >= 52);
+        assert!(
+            norm_count <= 10,
+            "expected at most 10 MemberRecordDto normalizations for limit=10, got {norm_count}"
+        );
+
+        // Also test multi-village admin query with limit=7 normalizes at most 7 rows.
+        let ((st_all, _, body_all), norm_count_all) =
+            aavin_membadu_backend::models::with_dto_normalization_counter(|| {
+                send_json(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/records?village_id=all&page=1&limit=7&sort=milk&order=desc",
+                    Some(&admin_token),
+                    None,
+                )
+            })
+            .await;
+        assert_eq!(st_all, StatusCode::OK);
+        assert_eq!(body_all["records"].as_array().unwrap().len(), 7);
+        assert!(
+            norm_count_all <= 7,
+            "expected at most 7 MemberRecordDto normalizations for all-village limit=7, got {norm_count_all}"
+        );
     })
     .await;
 }

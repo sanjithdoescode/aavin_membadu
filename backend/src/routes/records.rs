@@ -15,19 +15,20 @@ use axum::{
 };
 use calamine::{open_workbook_auto_from_rs, Data, Reader};
 use chrono::Utc;
-use futures_util::TryStreamExt;
-use mongodb::bson::{doc, oid::ObjectId};
+use futures_util::{stream, StreamExt, TryStreamExt};
+use mongodb::bson::{doc, oid::ObjectId, Bson, Document};
 use rust_xlsxwriter::{Color, Format, Workbook};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::AuthUser,
+    db::Db,
     error::AppError,
     models::{
-        normalize_services_with_custom, BulkDeleteRequest, CustomSchemeDoc, ImportCommitRequest,
-        ImportCommitResponse, ImportPreviewResponse, ImportRowCandidate, MatchedColumnInfo,
-        MemberRecordDoc, MemberRecordDto, MilkSocietyDoc, PaginationMeta, ServiceEntry,
-        UpsertMemberRequest,
+        count_received_services, normalize_services_with_custom, BulkDeleteRequest,
+        CustomSchemeDoc, ImportCommitRequest, ImportCommitResponse, ImportPreviewResponse,
+        ImportRowCandidate, MatchedColumnInfo, MemberRecordDoc, MemberRecordDto, MilkSocietyDoc,
+        PaginationMeta, ServiceEntry, UpsertMemberRequest,
     },
     pdf::build_records_pdf,
     schema::{
@@ -217,76 +218,6 @@ async fn load_records_for_villages(
     Ok(docs)
 }
 
-fn build_summary(
-    all_records: &[MemberRecordDto],
-    societies: &[MilkSocietyDoc],
-) -> RecordsSummary {
-    let mut total_milk = 0.0;
-    let mut total_in_milk = 0_u64;
-    let mut total_dry = 0_u64;
-    let mut total_services_availed = 0_usize;
-    let mut max_sl = 0_i64;
-    let mut sheets = HashSet::new();
-
-    let mut soc_agg: HashMap<&str, (usize, f64, u64, u64, usize)> = HashMap::new();
-
-    for r in all_records {
-        total_milk += r.milk_quantity_liters;
-        total_in_milk += r.milch_animals_in_milk as u64;
-        total_dry += r.milch_animals_dry as u64;
-        total_services_availed += r.services_count;
-        if r.sl_no > max_sl {
-            max_sl = r.sl_no;
-        }
-        if !r.source_sheet.trim().is_empty() {
-            sheets.insert(r.source_sheet.clone());
-        }
-        let e = soc_agg.entry(r.society_id.as_str()).or_insert((0, 0.0, 0, 0, 0));
-        e.0 += 1;
-        e.1 += r.milk_quantity_liters;
-        e.2 += r.milch_animals_in_milk as u64;
-        e.3 += r.milch_animals_dry as u64;
-        e.4 += r.services_count;
-    }
-
-    let mut source_sheets: Vec<String> = sheets.into_iter().collect();
-    source_sheets.sort();
-
-    let societies_summary = societies
-        .iter()
-        .map(|s| {
-            let (cnt, milk, im, dry, svcs) = soc_agg
-                .get(s.society_id.as_str())
-                .copied()
-                .unwrap_or((0, 0.0, 0, 0, 0));
-            SocietySummaryItem {
-                society_id: s.society_id.clone(),
-                code: s.code.clone(),
-                name: s.name.clone(),
-                tamil_name: s.tamil_name.clone(),
-                village_id: s.village_id.clone(),
-                village_name: s.village_name.clone(),
-                records: cnt,
-                total_milk_liters: (milk * 100.0).round() / 100.0,
-                in_milk: im,
-                dry,
-                services_availed: svcs,
-            }
-        })
-        .collect();
-
-    RecordsSummary {
-        total_records: all_records.len(),
-        total_milk_liters: (total_milk * 100.0).round() / 100.0,
-        total_in_milk,
-        total_dry,
-        total_services_availed,
-        next_sl_no: max_sl + 1,
-        source_sheets,
-        societies: societies_summary,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn apply_record_filters(
     records: Vec<MemberRecordDto>,
@@ -409,6 +340,573 @@ fn sort_records(records: &mut [MemberRecordDto], sort_key: &str, desc: bool) {
     });
 }
 
+const MULTI_VILLAGE_CONCURRENCY: usize = 8;
+const IMPORT_PREVIEW_IN_CHUNK_SIZE: usize = 5_000;
+
+fn escape_regex(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn bson_i64(doc: &Document, key: &str) -> i64 {
+    match doc.get(key) {
+        Some(Bson::Int64(v)) => *v,
+        Some(Bson::Int32(v)) => i64::from(*v),
+        Some(Bson::Double(v)) => *v as i64,
+        _ => 0,
+    }
+}
+
+fn bson_u64(doc: &Document, key: &str) -> u64 {
+    match doc.get(key) {
+        Some(Bson::Int64(v)) => (*v).max(0) as u64,
+        Some(Bson::Int32(v)) => (*v).max(0) as u64,
+        Some(Bson::Double(v)) => (*v).max(0.0) as u64,
+        _ => 0,
+    }
+}
+
+fn bson_f64(doc: &Document, key: &str) -> f64 {
+    match doc.get(key) {
+        Some(Bson::Double(v)) => *v,
+        Some(Bson::Int64(v)) => *v as f64,
+        Some(Bson::Int32(v)) => f64::from(*v),
+        _ => 0.0,
+    }
+}
+
+/// MongoDB aggregation expression matching `count_received_services` / `normalize_services_with_custom`.
+fn services_count_expr() -> Document {
+    doc! {
+        "$size": {
+            "$filter": {
+                "input": { "$objectToArray": { "$ifNull": ["$services", {}] } },
+                "as": "s",
+                "cond": {
+                    "$or": [
+                        { "$eq": ["$$s.v.received", true] },
+                        {
+                            "$and": [
+                                { "$eq": [{ "$type": "$$s.v.detail" }, "string"] },
+                                { "$ne": [{ "$trim": { "input": "$$s.v.detail" } }, ""] }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }
+    }
+}
+
+fn is_safe_dot_key(key: &str) -> bool {
+    !key.is_empty() && !key.contains('.') && !key.starts_with('$')
+}
+
+fn service_received_filter(key: &str) -> Document {
+    if is_safe_dot_key(key) {
+        let rec_path = format!("services.{key}.received");
+        let detail_path = format!("services.{key}.detail");
+        doc! {
+            "$or": [
+                { rec_path: true },
+                { detail_path: { "$type": "string", "$regex": "\\S" } }
+            ]
+        }
+    } else {
+        doc! {
+            "$expr": {
+                "$let": {
+                    "vars": {
+                        "entry": {
+                            "$getField": {
+                                "field": { "$literal": key },
+                                "input": { "$ifNull": ["$services", {}] }
+                            }
+                        }
+                    },
+                    "in": {
+                        "$or": [
+                            { "$eq": ["$$entry.received", true] },
+                            {
+                                "$and": [
+                                    { "$eq": [{ "$type": "$$entry.detail" }, "string"] },
+                                    { "$ne": [{ "$trim": { "input": "$$entry.detail" } }, ""] }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_record_filter_doc(
+    custom_schemes: &[CustomSchemeDoc],
+    society_filter: Option<&str>,
+    tab: Option<&str>,
+    service: Option<&str>,
+    category: Option<&str>,
+    source_sheet: Option<&str>,
+    search: Option<&str>,
+) -> Document {
+    let mut conditions: Vec<Document> = Vec::new();
+
+    if let Some(soc) = society_filter {
+        conditions.push(doc! { "society_id": soc });
+    }
+
+    match tab.unwrap_or("all") {
+        "high_yield" => conditions.push(doc! { "milk_quantity_liters": { "$gte": 80.0 } }),
+        "in_milk" => conditions.push(doc! { "milch_animals_in_milk": { "$gt": 0 } }),
+        "multi_service" => {
+            conditions.push(doc! { "$expr": { "$gte": [services_count_expr(), 5] } })
+        }
+        _ => {}
+    }
+
+    if let Some(svc) = service.filter(|s| !s.is_empty() && *s != "all") {
+        conditions.push(service_received_filter(svc));
+    }
+
+    if let Some(cat) = category.filter(|s| !s.is_empty() && *s != "all") {
+        let mut keys: Vec<&str> = SERVICE_COLUMNS
+            .iter()
+            .filter(|c| c.category == cat)
+            .map(|c| c.key)
+            .collect();
+        for cs in custom_schemes {
+            if cs.category == cat {
+                keys.push(cs.key.as_str());
+            }
+        }
+        if keys.is_empty() {
+            conditions.push(doc! { "_id": { "$exists": false } });
+        } else {
+            let or_clauses: Vec<Document> =
+                keys.into_iter().map(service_received_filter).collect();
+            conditions.push(doc! { "$or": or_clauses });
+        }
+    }
+
+    if let Some(sheet) = source_sheet.filter(|s| !s.is_empty() && *s != "all") {
+        conditions.push(doc! { "source_sheet": sheet });
+    }
+
+    if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        let escaped = escape_regex(q);
+        conditions.push(doc! {
+            "$or": [
+                { "member_name": { "$regex": &escaped, "$options": "i" } },
+                { "member_number": { "$regex": &escaped, "$options": "i" } },
+                { "society_name": { "$regex": &escaped, "$options": "i" } },
+                { "society_code": { "$regex": &escaped, "$options": "i" } },
+                { "village_id": { "$regex": &escaped, "$options": "i" } },
+                {
+                    "$expr": {
+                        "$regexMatch": {
+                            "input": { "$toString": "$sl_no" },
+                            "regex": &escaped,
+                            "options": "i"
+                        }
+                    }
+                },
+                { "source_sheet": { "$regex": &escaped, "$options": "i" } },
+                { "remarks": { "$regex": &escaped, "$options": "i" } },
+                {
+                    "$expr": {
+                        "$gt": [
+                            {
+                                "$size": {
+                                    "$filter": {
+                                        "input": { "$objectToArray": { "$ifNull": ["$services", {}] } },
+                                        "as": "s",
+                                        "cond": {
+                                            "$and": [
+                                                { "$eq": [{ "$type": "$$s.v.detail" }, "string"] },
+                                                {
+                                                    "$regexMatch": {
+                                                        "input": "$$s.v.detail",
+                                                        "regex": &escaped,
+                                                        "options": "i"
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            },
+                            0
+                        ]
+                    }
+                }
+            ]
+        });
+    }
+
+    match conditions.len() {
+        0 => doc! {},
+        1 => conditions.pop().unwrap(),
+        _ => doc! { "$and": conditions },
+    }
+}
+
+fn is_default_sort_key(sort_key: &str) -> bool {
+    !matches!(
+        sort_key,
+        "name" | "member_number" | "society" | "milk" | "in_milk" | "dry" | "services" | "updated"
+    )
+}
+
+fn build_sort_stages(sort_key: &str, desc: bool) -> (Vec<Document>, Vec<Document>) {
+    let dir = if desc { -1 } else { 1 };
+    match sort_key {
+        "name" => (
+            vec![
+                doc! { "$addFields": { "_sort_key": { "$toLower": { "$ifNull": ["$member_name", ""] } } } },
+                doc! { "$sort": { "_sort_key": dir } },
+            ],
+            vec![doc! { "$unset": "_sort_key" }],
+        ),
+        "member_number" => (
+            vec![
+                doc! { "$addFields": { "_sort_key": { "$toLower": { "$ifNull": ["$member_number", ""] } } } },
+                doc! { "$sort": { "_sort_key": dir } },
+            ],
+            vec![doc! { "$unset": "_sort_key" }],
+        ),
+        "society" => (
+            vec![
+                doc! { "$addFields": { "_sort_key": { "$toLower": { "$ifNull": ["$society_name", ""] } } } },
+                doc! { "$sort": { "_sort_key": dir, "sl_no": dir } },
+            ],
+            vec![doc! { "$unset": "_sort_key" }],
+        ),
+        "milk" => (vec![doc! { "$sort": { "milk_quantity_liters": dir } }], vec![]),
+        "in_milk" => (
+            vec![doc! { "$sort": { "milch_animals_in_milk": dir } }],
+            vec![],
+        ),
+        "dry" => (vec![doc! { "$sort": { "milch_animals_dry": dir } }], vec![]),
+        "services" => (
+            vec![
+                doc! { "$addFields": { "_sort_services": services_count_expr() } },
+                doc! { "$sort": { "_sort_services": dir } },
+            ],
+            vec![doc! { "$unset": "_sort_services" }],
+        ),
+        "updated" => (vec![doc! { "$sort": { "updated_at": dir } }], vec![]),
+        _ => (vec![doc! { "$sort": { "sl_no": dir } }], vec![]),
+    }
+}
+
+fn compare_record_docs(
+    a: &MemberRecordDoc,
+    a_services: usize,
+    b: &MemberRecordDoc,
+    b_services: usize,
+    sort_key: &str,
+    desc: bool,
+) -> std::cmp::Ordering {
+    let ord = match sort_key {
+        "name" => a
+            .member_name
+            .to_lowercase()
+            .cmp(&b.member_name.to_lowercase()),
+        "member_number" => a
+            .member_number
+            .to_lowercase()
+            .cmp(&b.member_number.to_lowercase()),
+        "society" => a
+            .society_name
+            .to_lowercase()
+            .cmp(&b.society_name.to_lowercase())
+            .then(a.sl_no.cmp(&b.sl_no)),
+        "milk" => a
+            .milk_quantity_liters
+            .partial_cmp(&b.milk_quantity_liters)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        "in_milk" => a.milch_animals_in_milk.cmp(&b.milch_animals_in_milk),
+        "dry" => a.milch_animals_dry.cmp(&b.milch_animals_dry),
+        "services" => a_services.cmp(&b_services),
+        "updated" => a.updated_at.cmp(&b.updated_at),
+        _ => a.village_id.cmp(&b.village_id).then(a.sl_no.cmp(&b.sl_no)),
+    };
+    if desc {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+#[derive(Debug, Default)]
+struct SocietyAgg {
+    records: usize,
+    total_milk_liters: f64,
+    in_milk: u64,
+    dry: u64,
+    services_availed: usize,
+}
+
+#[derive(Debug, Default)]
+struct VillageSummaryAgg {
+    total_records: usize,
+    total_milk_liters: f64,
+    total_in_milk: u64,
+    total_dry: u64,
+    total_services_availed: usize,
+    max_sl: i64,
+    source_sheets: Vec<String>,
+    by_society: HashMap<String, SocietyAgg>,
+}
+
+async fn fetch_village_summary(
+    db: &Db,
+    village_id: &str,
+    scope_match: &Document,
+) -> Result<VillageSummaryAgg, AppError> {
+    let col = db.records_collection(village_id);
+    let svc_expr = services_count_expr();
+
+    let mut pipeline = Vec::with_capacity(3);
+    if !scope_match.is_empty() {
+        pipeline.push(doc! { "$match": scope_match });
+    }
+    // Group once per society so `services_count_expr()` is evaluated once per document
+    // instead of once per $facet branch, then roll up overview + per-society via $facet.
+    pipeline.push(doc! {
+        "$group": {
+            "_id": { "$ifNull": ["$society_id", ""] },
+            "records": { "$sum": 1 },
+            "total_milk_liters": { "$sum": "$milk_quantity_liters" },
+            "in_milk": { "$sum": "$milch_animals_in_milk" },
+            "dry": { "$sum": "$milch_animals_dry" },
+            "services_availed": { "$sum": svc_expr },
+            "max_sl": { "$max": "$sl_no" },
+            "source_sheets": { "$addToSet": "$source_sheet" }
+        }
+    });
+    pipeline.push(doc! {
+        "$facet": {
+            "overview": [
+                {
+                    "$group": {
+                        "_id": Bson::Null,
+                        "total_records": { "$sum": "$records" },
+                        "total_milk_liters": { "$sum": "$total_milk_liters" },
+                        "total_in_milk": { "$sum": "$in_milk" },
+                        "total_dry": { "$sum": "$dry" },
+                        "total_services_availed": { "$sum": "$services_availed" },
+                        "max_sl": { "$max": "$max_sl" },
+                        "source_sheets_nested": { "$push": "$source_sheets" }
+                    }
+                },
+                {
+                    "$project": {
+                        "total_records": 1,
+                        "total_milk_liters": 1,
+                        "total_in_milk": 1,
+                        "total_dry": 1,
+                        "total_services_availed": 1,
+                        "max_sl": 1,
+                        "source_sheets": {
+                            "$reduce": {
+                                "input": "$source_sheets_nested",
+                                "initialValue": [],
+                                "in": { "$setUnion": ["$$value", "$$this"] }
+                            }
+                        }
+                    }
+                }
+            ],
+            "by_society": [
+                {
+                    "$project": {
+                        "records": 1,
+                        "total_milk_liters": 1,
+                        "in_milk": 1,
+                        "dry": 1,
+                        "services_availed": 1
+                    }
+                }
+            ]
+        }
+    });
+
+    let mut cursor = col.aggregate(pipeline).await?;
+    let mut agg = VillageSummaryAgg::default();
+
+    if let Some(root) = cursor.try_next().await? {
+        if let Ok(overview_arr) = root.get_array("overview")
+            && let Some(Bson::Document(ov)) = overview_arr.first()
+        {
+            agg.total_records = bson_u64(ov, "total_records") as usize;
+            agg.total_milk_liters = bson_f64(ov, "total_milk_liters");
+            agg.total_in_milk = bson_u64(ov, "total_in_milk");
+            agg.total_dry = bson_u64(ov, "total_dry");
+            agg.total_services_availed = bson_u64(ov, "total_services_availed") as usize;
+            agg.max_sl = bson_i64(ov, "max_sl").max(0);
+            if let Ok(sheets) = ov.get_array("source_sheets") {
+                for item in sheets {
+                    if let Bson::String(s) = item
+                        && !s.trim().is_empty()
+                    {
+                        agg.source_sheets.push(s.clone());
+                    }
+                }
+            }
+        }
+
+        if let Ok(soc_arr) = root.get_array("by_society") {
+            for item in soc_arr {
+                if let Bson::Document(sd) = item {
+                    let sid = sd.get_str("_id").unwrap_or("").to_string();
+                    agg.by_society.insert(
+                        sid,
+                        SocietyAgg {
+                            records: bson_u64(sd, "records") as usize,
+                            total_milk_liters: bson_f64(sd, "total_milk_liters"),
+                            in_milk: bson_u64(sd, "in_milk"),
+                            dry: bson_u64(sd, "dry"),
+                            services_availed: bson_u64(sd, "services_availed") as usize,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(agg)
+}
+
+async fn fetch_village_page_docs(
+    db: &Db,
+    village_id: &str,
+    filter: &Document,
+    sort_key: &str,
+    desc: bool,
+    skip: usize,
+    limit: usize,
+) -> Result<Vec<MemberRecordDoc>, AppError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let col = db.records_collection(village_id);
+    let (pre_sort, post_limit) = build_sort_stages(sort_key, desc);
+    let mut pipeline = Vec::with_capacity(pre_sort.len() + post_limit.len() + 3);
+
+    if !filter.is_empty() {
+        pipeline.push(doc! { "$match": filter });
+    }
+    pipeline.extend(pre_sort);
+    if skip > 0 {
+        pipeline.push(doc! { "$skip": skip as i64 });
+    }
+    pipeline.push(doc! { "$limit": limit as i64 });
+    pipeline.extend(post_limit);
+
+    let mut cursor = col
+        .aggregate(pipeline)
+        .with_type::<MemberRecordDoc>()
+        .await?;
+    let mut docs = Vec::with_capacity(limit.min(200));
+    while let Some(doc) = cursor.try_next().await? {
+        docs.push(doc);
+    }
+    Ok(docs)
+}
+
+fn finalize_summary(
+    village_aggs: Vec<VillageSummaryAgg>,
+    societies: &[MilkSocietyDoc],
+) -> RecordsSummary {
+    let mut total_records = 0_usize;
+    let mut total_milk = 0.0_f64;
+    let mut total_in_milk = 0_u64;
+    let mut total_dry = 0_u64;
+    let mut total_services_availed = 0_usize;
+    let mut max_sl = 0_i64;
+    let mut sheets = HashSet::new();
+    let mut soc_agg: HashMap<String, SocietyAgg> = HashMap::new();
+
+    for v in village_aggs {
+        total_records += v.total_records;
+        total_milk += v.total_milk_liters;
+        total_in_milk += v.total_in_milk;
+        total_dry += v.total_dry;
+        total_services_availed += v.total_services_availed;
+        if v.max_sl > max_sl {
+            max_sl = v.max_sl;
+        }
+        for s in v.source_sheets {
+            sheets.insert(s);
+        }
+        for (sid, sa) in v.by_society {
+            let entry = soc_agg.entry(sid).or_default();
+            entry.records += sa.records;
+            entry.total_milk_liters += sa.total_milk_liters;
+            entry.in_milk += sa.in_milk;
+            entry.dry += sa.dry;
+            entry.services_availed += sa.services_availed;
+        }
+    }
+
+    let mut source_sheets: Vec<String> = sheets.into_iter().collect();
+    source_sheets.sort();
+
+    let societies_summary = societies
+        .iter()
+        .map(|s| {
+            let sa = soc_agg.get(s.society_id.as_str());
+            let (cnt, milk, im, dry, svcs) = sa
+                .map(|a| {
+                    (
+                        a.records,
+                        a.total_milk_liters,
+                        a.in_milk,
+                        a.dry,
+                        a.services_availed,
+                    )
+                })
+                .unwrap_or((0, 0.0, 0, 0, 0));
+            SocietySummaryItem {
+                society_id: s.society_id.clone(),
+                code: s.code.clone(),
+                name: s.name.clone(),
+                tamil_name: s.tamil_name.clone(),
+                village_id: s.village_id.clone(),
+                village_name: s.village_name.clone(),
+                records: cnt,
+                total_milk_liters: (milk * 100.0).round() / 100.0,
+                in_milk: im,
+                dry,
+                services_availed: svcs,
+            }
+        })
+        .collect();
+
+    RecordsSummary {
+        total_records,
+        total_milk_liters: (total_milk * 100.0).round() / 100.0,
+        total_in_milk,
+        total_dry,
+        total_services_availed,
+        next_sl_no: max_sl + 1,
+        source_sheets,
+        societies: societies_summary,
+    }
+}
+
 pub async fn list_records(
     auth: AuthUser,
     State(state): State<Arc<AppState>>,
@@ -425,21 +923,35 @@ pub async fn list_records(
         .filter(|s| !auth.is_society_user() || auth.society_id.as_deref() == Some(s.society_id.as_str()))
         .collect();
 
-    let all_records = load_records_for_villages(&state, &scoped_villages, &custom_schemes).await?;
-    let scoped_records_for_summary: Vec<MemberRecordDto> = if auth.is_society_user() {
-        all_records
-            .iter()
-            .filter(|r| auth.society_id.as_deref() == Some(r.society_id.as_str()))
-            .cloned()
-            .collect()
+    let sort_key = query.sort.as_deref().unwrap_or("sl_no");
+    let desc = query.order.as_deref().unwrap_or("asc") == "desc";
+    let limit = query.limit.unwrap_or(25).clamp(1, 200);
+    let requested_page = query.page.unwrap_or(1).max(1);
+
+    if scoped_villages.is_empty() {
+        return Ok(Json(RecordsListResponse {
+            records: Vec::new(),
+            summary: finalize_summary(Vec::new(), &visible_societies),
+            pagination: PaginationMeta {
+                page: 1,
+                limit,
+                total_items: 0,
+                total_pages: 0,
+                has_prev: false,
+                has_next: false,
+            },
+        }));
+    }
+
+    // Scope match applies only to society_user (summary is over full authorized scope).
+    let scope_match = if auth.is_society_user() {
+        let assigned = auth.society_id.as_deref().unwrap_or("");
+        doc! { "society_id": assigned }
     } else {
-        all_records.clone()
+        doc! {}
     };
 
-    let summary = build_summary(&scoped_records_for_summary, &visible_societies);
-
-    let mut filtered = apply_record_filters(
-        all_records,
+    let full_filter = build_record_filter_doc(
         &custom_schemes,
         society_filter,
         query.tab.as_deref(),
@@ -448,25 +960,235 @@ pub async fn list_records(
         query.source_sheet.as_deref(),
         query.search.as_deref(),
     );
+    let has_extra_table_filters = full_filter != scope_match;
 
-    let sort_key = query.sort.as_deref().unwrap_or("sl_no");
-    let desc = query.order.as_deref().unwrap_or("asc") == "desc";
-    sort_records(&mut filtered, sort_key, desc);
+    if scoped_villages.len() == 1 {
+        let vid = &scoped_villages[0];
+        let optimistic_offset = (requested_page - 1) * limit;
 
-    let limit = query.limit.unwrap_or(25).clamp(1, 200);
-    let total_items = filtered.len();
+        let summary_fut = fetch_village_summary(&state.db, vid, &scope_match);
+        let count_fut = async {
+            if has_extra_table_filters {
+                let c = state
+                    .db
+                    .records_collection(vid)
+                    .count_documents(full_filter.clone())
+                    .await?;
+                Ok::<Option<usize>, AppError>(Some(c as usize))
+            } else {
+                Ok(None)
+            }
+        };
+        let page_fut = fetch_village_page_docs(
+            &state.db,
+            vid,
+            &full_filter,
+            sort_key,
+            desc,
+            optimistic_offset,
+            limit,
+        );
+
+        let (village_summary, filtered_count_opt, mut page_docs) =
+            tokio::try_join!(summary_fut, count_fut, page_fut)?;
+
+        let total_items = filtered_count_opt.unwrap_or(village_summary.total_records);
+        let total_pages = total_items.div_ceil(limit);
+        let effective_pages = total_pages.max(1);
+        let page = requested_page.clamp(1, effective_pages);
+
+        if page != requested_page && total_items > 0 {
+            let clamped_offset = (page - 1) * limit;
+            page_docs = fetch_village_page_docs(
+                &state.db,
+                vid,
+                &full_filter,
+                sort_key,
+                desc,
+                clamped_offset,
+                limit,
+            )
+            .await?;
+        }
+
+        let summary = finalize_summary(vec![village_summary], &visible_societies);
+        let records = page_docs
+            .into_iter()
+            .map(|d| MemberRecordDto::from_doc(d, &custom_schemes))
+            .collect();
+
+        return Ok(Json(RecordsListResponse {
+            records,
+            summary,
+            pagination: PaginationMeta {
+                page,
+                limit,
+                total_items,
+                total_pages,
+                has_prev: page > 1,
+                has_next: total_pages > 0 && page < total_pages,
+            },
+        }));
+    }
+
+    // Multi-village admin query path with bounded concurrency.
+    let mut ordered_villages = scoped_villages;
+    ordered_villages.sort();
+    if desc && is_default_sort_key(sort_key) {
+        ordered_villages.reverse();
+    }
+
+    // Phase 1: concurrently gather per-village summary ($facet) and filtered count.
+    let phase1_results: Vec<(String, VillageSummaryAgg, usize)> = stream::iter(ordered_villages.iter().cloned())
+        .map(|vid| {
+            let db = state.db.clone();
+            let scope_m = scope_match.clone();
+            let filter_m = full_filter.clone();
+            async move {
+                let summary_fut = fetch_village_summary(&db, &vid, &scope_m);
+                let count_fut = async {
+                    if has_extra_table_filters {
+                        let c = db
+                            .records_collection(&vid)
+                            .count_documents(filter_m)
+                            .await?;
+                        Ok::<Option<usize>, AppError>(Some(c as usize))
+                    } else {
+                        Ok(None)
+                    }
+                };
+                let (v_summary, count_opt) = tokio::try_join!(summary_fut, count_fut)?;
+                let v_filtered = count_opt.unwrap_or(v_summary.total_records);
+                Ok::<(String, VillageSummaryAgg, usize), AppError>((vid, v_summary, v_filtered))
+            }
+        })
+        .buffer_unordered(MULTI_VILLAGE_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    let mut counts_by_village: HashMap<String, usize> =
+        HashMap::with_capacity(phase1_results.len());
+    let mut village_summaries = Vec::with_capacity(phase1_results.len());
+    let mut total_items = 0_usize;
+
+    for (vid, v_summary, v_filtered) in phase1_results {
+        total_items += v_filtered;
+        counts_by_village.insert(vid, v_filtered);
+        village_summaries.push(v_summary);
+    }
+
+    let summary = finalize_summary(village_summaries, &visible_societies);
     let total_pages = total_items.div_ceil(limit);
     let effective_pages = total_pages.max(1);
-    let page = query.page.unwrap_or(1).clamp(1, effective_pages);
+    let page = requested_page.clamp(1, effective_pages);
     let offset = (page - 1) * limit;
-    let page_slice = filtered
+
+    let page_docs: Vec<MemberRecordDoc> = if total_items == 0 {
+        Vec::new()
+    } else if is_default_sort_key(sort_key) {
+        // Default (village_id, sl_no) ordering: skip non-overlapping villages completely.
+        let mut cumulative = 0_usize;
+        let mut needed = limit;
+        let mut slice_tasks: Vec<(usize, String, usize, usize)> = Vec::new();
+
+        for (order_idx, vid) in ordered_villages.iter().enumerate() {
+            let v_count = counts_by_village.get(vid).copied().unwrap_or(0);
+            if v_count == 0 {
+                continue;
+            }
+            let v_end = cumulative + v_count;
+            if v_end > offset && needed > 0 {
+                let local_skip = offset.saturating_sub(cumulative);
+                let local_take = needed.min(v_count - local_skip);
+                slice_tasks.push((order_idx, vid.clone(), local_skip, local_take));
+                needed -= local_take;
+            }
+            cumulative = v_end;
+            if needed == 0 {
+                break;
+            }
+        }
+
+        let mut fetched: Vec<(usize, Vec<MemberRecordDoc>)> = stream::iter(slice_tasks)
+            .map(|(order_idx, vid, local_skip, local_take)| {
+                let db = state.db.clone();
+                let filter_m = full_filter.clone();
+                async move {
+                    let docs = fetch_village_page_docs(
+                        &db,
+                        &vid,
+                        &filter_m,
+                        sort_key,
+                        desc,
+                        local_skip,
+                        local_take,
+                    )
+                    .await?;
+                    Ok::<(usize, Vec<MemberRecordDoc>), AppError>((order_idx, docs))
+                }
+            })
+            .buffer_unordered(MULTI_VILLAGE_CONCURRENCY)
+            .try_collect()
+            .await?;
+
+        fetched.sort_by_key(|(idx, _)| *idx);
+        fetched.into_iter().flat_map(|(_, docs)| docs).collect()
+    } else {
+        // Non-default sort across villages: fetch bounded top (offset + limit) sorted candidates per village.
+        let per_village_cap = offset + limit;
+        let non_empty_villages: Vec<(String, usize)> = ordered_villages
+            .into_iter()
+            .filter_map(|vid| {
+                let v_count = counts_by_village.get(&vid).copied().unwrap_or(0);
+                (v_count > 0).then_some((vid, per_village_cap.min(v_count)))
+            })
+            .collect();
+
+        let candidate_batches: Vec<Vec<MemberRecordDoc>> = stream::iter(non_empty_villages)
+            .map(|(vid, cap)| {
+                let db = state.db.clone();
+                let filter_m = full_filter.clone();
+                async move {
+                    fetch_village_page_docs(&db, &vid, &filter_m, sort_key, desc, 0, cap).await
+                }
+            })
+            .buffer_unordered(MULTI_VILLAGE_CONCURRENCY)
+            .try_collect()
+            .await?;
+
+        let compute_services = sort_key == "services";
+        let mut candidates: Vec<(MemberRecordDoc, usize)> = candidate_batches
+            .into_iter()
+            .flatten()
+            .map(|doc| {
+                let svc_cnt = if compute_services {
+                    count_received_services(&doc.services)
+                } else {
+                    0
+                };
+                (doc, svc_cnt)
+            })
+            .collect();
+
+        candidates.sort_by(|(a_doc, a_svc), (b_doc, b_svc)| {
+            compare_record_docs(a_doc, *a_svc, b_doc, *b_svc, sort_key, desc)
+        });
+
+        candidates
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(doc, _)| doc)
+            .collect()
+    };
+
+    let records = page_docs
         .into_iter()
-        .skip(offset)
-        .take(limit)
+        .map(|d| MemberRecordDto::from_doc(d, &custom_schemes))
         .collect();
 
     Ok(Json(RecordsListResponse {
-        records: page_slice,
+        records,
         summary,
         pagination: PaginationMeta {
             page,
@@ -1065,14 +1787,22 @@ pub async fn import_preview(
         ));
     }
 
-    let existing_records =
-        load_records_for_villages(&state, &[target_village], &custom_schemes).await?;
-    let existing_member_numbers: HashSet<String> = existing_records
-        .iter()
-        .map(|r| r.member_number.clone())
-        .collect();
-    let mut next_sl = existing_records.iter().map(|r| r.sl_no).max().unwrap_or(0) + 1;
+    let col_raw = state
+        .db
+        .database
+        .collection::<Document>(&format!("records_{target_village}"));
+    let max_sl_doc = col_raw
+        .find_one(doc! {})
+        .sort(doc! { "sl_no": -1 })
+        .projection(doc! { "_id": 0, "sl_no": 1 })
+        .await?;
+    let max_sl = max_sl_doc
+        .as_ref()
+        .map(|d| bson_i64(d, "sl_no"))
+        .unwrap_or(0);
+    let mut next_sl = max_sl.max(0) + 1;
 
+    let empty_existing: HashSet<String> = HashSet::new();
     let mut sheets_detected = Vec::new();
     let mut matched_columns = Vec::new();
     let mut all_rows = Vec::new();
@@ -1096,7 +1826,7 @@ pub async fn import_preview(
         all_rows.extend(parse_sheet_rows(
             &sheet_name,
             &matrix,
-            &existing_member_numbers,
+            &empty_existing,
             &societies,
             &default_society,
             &custom_schemes,
@@ -1121,7 +1851,7 @@ pub async fn import_preview(
                 all_rows.extend(parse_sheet_rows(
                     &label,
                     &matrix,
-                    &existing_member_numbers,
+                    &empty_existing,
                     &societies,
                     &default_society,
                     &custom_schemes,
@@ -1130,6 +1860,32 @@ pub async fn import_preview(
                     &mut skipped_rows,
                 ));
             }
+        }
+    }
+
+    let candidate_numbers: Vec<String> = all_rows
+        .iter()
+        .map(|r| r.member_number.clone())
+        .collect::<HashSet<String>>()
+        .into_iter()
+        .collect();
+
+    let mut existing_member_numbers: HashSet<String> = HashSet::new();
+    for chunk in candidate_numbers.chunks(IMPORT_PREVIEW_IN_CHUNK_SIZE) {
+        let mut cursor = col_raw
+            .find(doc! { "member_number": { "$in": chunk } })
+            .projection(doc! { "_id": 0, "member_number": 1 })
+            .await?;
+        while let Some(doc) = cursor.try_next().await? {
+            if let Ok(mn) = doc.get_str("member_number") {
+                existing_member_numbers.insert(mn.to_string());
+            }
+        }
+    }
+
+    for row in &mut all_rows {
+        if existing_member_numbers.contains(&row.member_number) {
+            row.status = "existing".to_string();
         }
     }
 
@@ -1612,5 +2368,33 @@ mod tests {
         assert_eq!(sanitize_spreadsheet_text("-1+1"), "'-1+1");
         assert_eq!(sanitize_spreadsheet_text("@evil"), "'@evil");
         assert_eq!(sanitize_spreadsheet_text("M. Karuppasamy"), "M. Karuppasamy");
+    }
+
+    #[test]
+    fn escape_regex_neutralizes_all_metacharacters() {
+        let raw = r"a.b+c*d?e(f)g|h[i]j{k}l^m$n\o";
+        let escaped = escape_regex(raw);
+        assert_eq!(escaped, r"a\.b\+c\*d\?e\(f\)g\|h\[i\]j\{k\}l\^m\$n\\o");
+        assert_eq!(escape_regex("Karuppasamy 123"), "Karuppasamy 123");
+    }
+
+    #[test]
+    fn build_record_filter_doc_handles_empty_and_compound_filters() {
+        let empty = build_record_filter_doc(&[], None, Some("all"), Some("all"), Some("all"), Some("all"), Some("   "));
+        assert!(empty.is_empty());
+
+        let single = build_record_filter_doc(&[], Some("soc-1"), None, None, None, None, None);
+        assert_eq!(single, doc! { "society_id": "soc-1" });
+
+        let compound = build_record_filter_doc(
+            &[],
+            Some("soc-1"),
+            Some("high_yield"),
+            None,
+            None,
+            Some("Sheet1"),
+            Some("a+b"),
+        );
+        assert!(compound.contains_key("$and"));
     }
 }

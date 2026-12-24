@@ -1,10 +1,46 @@
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap, future::Future};
 
 use chrono::{DateTime, Utc};
 use mongodb::bson::oid::ObjectId;
 use serde::{Deserialize, Serialize};
 
 use crate::schema::SERVICE_COLUMNS;
+
+tokio::task_local! {
+    static DTO_NORMALIZATION_COUNT: Cell<usize>;
+}
+
+/// Runs an async block while counting how many times `MemberRecordDto::from_doc`
+/// is invoked within the current task. Useful for regression tests asserting
+/// that pagination only normalizes at most `limit` rows.
+pub async fn with_dto_normalization_counter<F, Fut, T>(f: F) -> (T, usize)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = T>,
+{
+    DTO_NORMALIZATION_COUNT
+        .scope(Cell::new(0), async move {
+            let res = f().await;
+            let count = DTO_NORMALIZATION_COUNT.with(|c| c.get());
+            (res, count)
+        })
+        .await
+}
+
+/// Counts received services on a raw `MemberRecordDoc::services` map using the
+/// exact same semantics as `normalize_services_with_custom` without allocating.
+pub fn count_received_services(services: &BTreeMap<String, ServiceEntry>) -> usize {
+    services
+        .values()
+        .filter(|entry| {
+            entry.received
+                || entry
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| !d.trim().is_empty())
+        })
+        .count()
+}
 
 fn default_role() -> String {
     "village_user".to_string()
@@ -330,6 +366,7 @@ pub struct MemberRecordDto {
 
 impl MemberRecordDto {
     pub fn from_doc(doc: MemberRecordDoc, custom_schemes: &[CustomSchemeDoc]) -> Self {
+        let _ = DTO_NORMALIZATION_COUNT.try_with(|c| c.set(c.get() + 1));
         let services = normalize_services_with_custom(Some(doc.services), custom_schemes);
         let services_count = services.values().filter(|s| s.received).count();
         let total_milch_animals = doc.milch_animals_in_milk + doc.milch_animals_dry;

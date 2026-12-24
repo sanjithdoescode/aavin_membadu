@@ -104,6 +104,20 @@ impl Db {
         .await?;
         col.create_index(IndexModel::builder().keys(doc! { "source_sheet": 1 }).build())
             .await?;
+        col.create_index(
+            IndexModel::builder()
+                .keys(doc! { "society_id": 1, "sl_no": 1 })
+                .build(),
+        )
+        .await?;
+        col.create_index(
+            IndexModel::builder()
+                .keys(doc! { "society_id": 1, "milk_quantity_liters": -1 })
+                .build(),
+        )
+        .await?;
+        col.create_index(IndexModel::builder().keys(doc! { "updated_at": -1 }).build())
+            .await?;
 
         Ok(())
     }
