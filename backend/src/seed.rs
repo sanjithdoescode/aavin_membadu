@@ -8,8 +8,8 @@ use crate::{
     db::Db,
     error::AppError,
     models::{
-        normalize_services, BmcDoc, CustomSchemeDoc, DistrictDoc, MemberRecordDoc, MilkSocietyDoc,
-        ServiceEntry, UnionDoc, VillageDoc, VillageUserDoc,
+        count_received_services, normalize_services, BmcDoc, CustomSchemeDoc, DistrictDoc,
+        MemberRecordDoc, MilkSocietyDoc, ServiceEntry, UnionDoc, VillageDoc, VillageUserDoc,
     },
     schema::{
         DEFAULT_BMCS, DEFAULT_DISTRICT_CODE, DEFAULT_DISTRICT_NAME, DEFAULT_DISTRICT_TAMIL,
@@ -1196,6 +1196,8 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
                     }
                     let sl = (idx + 1) as i64;
                     let ts = now - Duration::days((15 - idx) as i64);
+                    let services = normalize_services(Some(svc_map));
+                    let services_count = count_received_services(&services) as u32;
                     MemberRecordDoc {
                         id: ObjectId::new(),
                         village_id: village.id.to_string(),
@@ -1208,7 +1210,8 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
                         milk_quantity_liters: p.milk,
                         milch_animals_in_milk: p.in_milk,
                         milch_animals_dry: p.dry,
-                        services: normalize_services(Some(svc_map)),
+                        services_count,
+                        services,
                         source_sheet: p.sheet.to_string(),
                         remarks: p.remarks.map(str::to_string),
                         created_by: village.default_username.to_string(),

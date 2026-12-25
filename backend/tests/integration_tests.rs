@@ -1918,7 +1918,7 @@ async fn reference_analytics_json(
 
 #[tokio::test]
 async fn test_analytics_org_and_schema_parity_edge_cases_and_regression() {
-    use aavin_membadu_backend::models::{MemberRecordDoc, ServiceEntry};
+    use aavin_membadu_backend::models::{count_received_services, MemberRecordDoc, ServiceEntry};
     use chrono::Utc;
     use futures_util::TryStreamExt;
     use mongodb::bson::{doc, oid::ObjectId};
@@ -2008,6 +2008,7 @@ async fn test_analytics_org_and_schema_parity_edge_cases_and_regression() {
                 detail: Some("2024 grant".to_string()),
             },
         );
+        let edge_services_count = count_received_services(&edge_services) as u32;
         ctx.db
             .records_collection("thirumanagalam")
             .insert_one(MemberRecordDoc {
@@ -2022,6 +2023,7 @@ async fn test_analytics_org_and_schema_parity_edge_cases_and_regression() {
                 milk_quantity_liters: 999.75,
                 milch_animals_in_milk: 6,
                 milch_animals_dry: 2,
+                services_count: edge_services_count,
                 services: edge_services,
                 source_sheet: "EdgeSheet".to_string(),
                 remarks: None,
@@ -2761,6 +2763,465 @@ async fn test_large_30k_xlsx_import_preview_bounded_and_multipart_commit_succeed
         assert_eq!(commit_body["inserted"], 30_000);
         assert_eq!(commit_body["updated"], 0);
         assert_eq!(commit_body["skipped"], 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_materialized_services_count_writes_backfill_and_dynamic_village_indexes() {
+    use futures_util::TryStreamExt;
+    use mongodb::bson::{doc, oid::ObjectId, Document};
+
+    with_test_app(15, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        let expected_index_names = [
+            "member_number_1",
+            "sl_no_1",
+            "society_id_1",
+            "milk_quantity_liters_-1",
+            "source_sheet_1",
+            "society_id_1_sl_no_1",
+            "society_id_1_milk_quantity_liters_-1",
+            "updated_at_-1",
+            "services_count_-1",
+            "society_id_1_services_count_-1",
+            "milch_animals_in_milk_-1",
+            "society_id_1_milch_animals_in_milk_-1",
+            "milch_animals_dry_-1",
+            "member_name_1_ci",
+            "member_number_1_ci",
+            "society_name_1_sl_no_1_ci",
+        ];
+
+        // 1. Verify static village has all expected indexes and unique member_number_1 is unchanged
+        let thm_col = ctx.db.records_collection("thirumanagalam");
+        let thm_indexes: Vec<mongodb::IndexModel> = thm_col
+            .list_indexes()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let thm_names: Vec<String> = thm_indexes
+            .iter()
+            .filter_map(|idx| idx.options.as_ref().and_then(|o| o.name.clone()))
+            .collect();
+        for name in &expected_index_names {
+            assert!(
+                thm_names.iter().any(|n| n == name),
+                "missing index {name} on records_thirumanagalam; found: {thm_names:?}"
+            );
+        }
+        let unique_member_idx = thm_indexes
+            .iter()
+            .find(|idx| {
+                idx.options
+                    .as_ref()
+                    .and_then(|o| o.name.as_deref())
+                    == Some("member_number_1")
+            })
+            .expect("member_number_1 index must exist");
+        assert_eq!(
+            unique_member_idx.options.as_ref().and_then(|o| o.unique),
+            Some(true),
+            "member_number_1 must remain unique"
+        );
+        assert!(
+            unique_member_idx
+                .options
+                .as_ref()
+                .and_then(|o| o.collation.as_ref())
+                .is_none(),
+            "member_number_1 must remain non-collated"
+        );
+        for ci_name in ["member_name_1_ci", "member_number_1_ci", "society_name_1_sl_no_1_ci"] {
+            let ci_idx = thm_indexes
+                .iter()
+                .find(|idx| idx.options.as_ref().and_then(|o| o.name.as_deref()) == Some(ci_name))
+                .unwrap();
+            let col_opt = ci_idx
+                .options
+                .as_ref()
+                .and_then(|o| o.collation.as_ref())
+                .expect("collation must be set on _ci index");
+            assert_eq!(col_opt.locale, "en");
+            assert!(matches!(
+                col_opt.strength,
+                Some(mongodb::options::CollationStrength::Secondary)
+            ));
+        }
+
+        // 2. Verify seeded records all have accurate persisted services_count
+        let raw_thm = ctx.db.database.collection::<Document>("records_thirumanagalam");
+        let missing_after_seed = raw_thm
+            .count_documents(doc! { "services_count": { "$exists": false } })
+            .await
+            .unwrap();
+        assert_eq!(missing_after_seed, 0);
+        let mut seeded_cur = thm_col.find(doc! {}).await.unwrap();
+        while let Some(rec) = seeded_cur.try_next().await.unwrap() {
+            assert_eq!(
+                rec.services_count as usize,
+                aavin_membadu_backend::models::count_received_services(&rec.services),
+                "seeded record {} has mismatched services_count",
+                rec.member_number
+            );
+        }
+
+        // 3. Verify create_record and update_record persist accurate services_count
+        let (create_st, _, created) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": "thirumanagalam",
+                "sl_no": 8801,
+                "member_number": "SVC-PERSIST-01",
+                "member_name": "Persist Test",
+                "milk_quantity_liters": 42.5,
+                "milch_animals_in_milk": 3,
+                "milch_animals_dry": 1,
+                "services": {
+                    "cattle_feed": { "received": true, "detail": "50 kg" },
+                    "mineral_mixture": { "received": false, "detail": "  10 kg  " },
+                    "kcc_loan": { "received": false, "detail": "   " }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(create_st, StatusCode::CREATED);
+        assert_eq!(created["services_count"], 2);
+        let created_id = created["id"].as_str().unwrap().to_string();
+        let created_raw = raw_thm
+            .find_one(doc! { "member_number": "SVC-PERSIST-01" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(created_raw.get_i64("services_count").or_else(|_| created_raw.get_i32("services_count").map(i64::from)).unwrap(), 2);
+
+        let (upd_st, _, updated) = send_json(
+            &ctx.app,
+            Method::PUT,
+            &format!("/api/records/{created_id}"),
+            Some(&admin_token),
+            Some(json!({
+                "village_id": "thirumanagalam",
+                "sl_no": 8801,
+                "member_number": "SVC-PERSIST-01",
+                "member_name": "Persist Test Updated",
+                "milk_quantity_liters": 50.0,
+                "milch_animals_in_milk": 4,
+                "milch_animals_dry": 0,
+                "services": {
+                    "cattle_feed": { "received": true, "detail": "50 kg" },
+                    "mineral_mixture": { "received": true, "detail": "10 kg" },
+                    "kcc_loan": { "received": true, "detail": "Approved" },
+                    "milk_testing": { "received": true }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(upd_st, StatusCode::OK);
+        assert_eq!(updated["services_count"], 4);
+        let updated_raw = raw_thm
+            .find_one(doc! { "member_number": "SVC-PERSIST-01" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_raw.get_i64("services_count").or_else(|_| updated_raw.get_i32("services_count").map(i64::from)).unwrap(), 4);
+
+        // 4. Verify import_commit (insert and upsert update) persists accurate services_count
+        let csv_insert = "\
+Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC Loan,Cattle Feed,Milk Testing\n\
+8802,SVC-IMP-01,Import Member,30.0,2,0,Yes,50kg,No\n";
+        let (ct1, req1) = build_multipart_with_fields(
+            &[("mode", "upsert"), ("village_id", "thirumanagalam")],
+            "file",
+            "imp1.csv",
+            csv_insert.as_bytes(),
+        );
+        let (st1, _, _) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records/import/commit",
+            Some(&admin_token),
+            Some(&ct1),
+            req1,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        let imp_raw1 = raw_thm
+            .find_one(doc! { "member_number": "SVC-IMP-01" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(imp_raw1.get_i64("services_count").or_else(|_| imp_raw1.get_i32("services_count").map(i64::from)).unwrap(), 2);
+
+        let csv_update = "\
+Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC Loan,Cattle Feed,Milk Testing\n\
+8802,SVC-IMP-01,Import Member,35.0,2,0,Yes,50kg,Yes\n";
+        let (ct2, req2) = build_multipart_with_fields(
+            &[("mode", "upsert"), ("village_id", "thirumanagalam")],
+            "file",
+            "imp2.csv",
+            csv_update.as_bytes(),
+        );
+        let (st2, _, _) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records/import/commit",
+            Some(&admin_token),
+            Some(&ct2),
+            req2,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        let imp_raw2 = raw_thm
+            .find_one(doc! { "member_number": "SVC-IMP-01" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(imp_raw2.get_i64("services_count").or_else(|_| imp_raw2.get_i32("services_count").map(i64::from)).unwrap(), 3);
+
+        // 5. Create a dynamic village and verify startup backfill + dynamic village index coverage
+        let (v_st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/org/villages",
+            Some(&admin_token),
+            Some(json!({
+                "id": "dyn_backfill_village",
+                "name": "Dynamic Backfill Village",
+                "tamil_name": "டைனமிக் கிராமம்",
+                "society_code": "MD-DYN-01",
+                "district_code": "MDU",
+                "union_code": "MDMPU",
+                "bmc_code": "THM-BMC"
+            })),
+        )
+        .await;
+        assert_eq!(v_st, StatusCode::CREATED);
+
+        // Drop one of the new indexes on the dynamic village to verify startup ensure_indexes recreates it
+        let dyn_col = ctx.db.records_collection("dyn_backfill_village");
+        dyn_col.drop_index("services_count_-1").await.unwrap();
+
+        // Insert legacy docs missing `services_count` into both static and dynamic village collections
+        let now = chrono::Utc::now();
+        let legacy_services = doc! {
+            "cattle_feed": { "received": true, "detail": "50 kg" },
+            "mineral_mixture": { "received": false, "detail": "  issued  " },
+            "kcc_loan": { "received": false, "detail": "   \t  " },
+            "legacy_custom_key": { "received": true }
+        };
+        for (vid, mem_no) in [
+            ("thirumanagalam", "LEGACY-STATIC-01"),
+            ("dyn_backfill_village", "LEGACY-DYN-01"),
+        ] {
+            ctx.db
+                .database
+                .collection::<Document>(&format!("records_{vid}"))
+                .insert_one(doc! {
+                    "_id": ObjectId::new(),
+                    "village_id": vid,
+                    "society_id": "soc-legacy",
+                    "society_name": "Legacy Society",
+                    "society_code": "LEG-01",
+                    "sl_no": 9901_i64,
+                    "member_number": mem_no,
+                    "member_name": "Legacy Member",
+                    "milk_quantity_liters": 25.0,
+                    "milch_animals_in_milk": 2_i32,
+                    "milch_animals_dry": 1_i32,
+                    "services": &legacy_services,
+                    "source_sheet": "LegacySheet",
+                    "created_by": "legacy",
+                    "created_at": now.to_rfc3339(),
+                    "updated_at": now.to_rfc3339(),
+                })
+                .await
+                .unwrap();
+        }
+
+        // Re-run startup ensure_indexes + backfill_services_count
+        ctx.db.ensure_indexes().await.unwrap();
+        let modified_first = ctx.db.backfill_services_count().await.unwrap();
+        assert_eq!(modified_first, 2, "both static and dynamic legacy docs must be backfilled");
+
+        // Second run must be idempotent (0 modified)
+        let modified_second = ctx.db.backfill_services_count().await.unwrap();
+        assert_eq!(modified_second, 0, "backfill must be idempotent");
+
+        for (vid, mem_no) in [
+            ("thirumanagalam", "LEGACY-STATIC-01"),
+            ("dyn_backfill_village", "LEGACY-DYN-01"),
+        ] {
+            let doc = ctx
+                .db
+                .database
+                .collection::<Document>(&format!("records_{vid}"))
+                .find_one(doc! { "member_number": mem_no })
+                .await
+                .unwrap()
+                .unwrap();
+            let cnt = doc
+                .get_i32("services_count")
+                .map(i64::from)
+                .or_else(|_| doc.get_i64("services_count"))
+                .unwrap();
+            assert_eq!(cnt, 3, "backfilled services_count for {mem_no} must equal 3");
+        }
+
+        // Verify dynamic village has all expected indexes restored by ensure_indexes()
+        let dyn_names = dyn_col.list_index_names().await.unwrap();
+        for name in &expected_index_names {
+            assert!(
+                dyn_names.iter().any(|n| n == name),
+                "missing index {name} on records_dyn_backfill_village; found: {dyn_names:?}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_explain_execution_stats_uses_ixscan_for_filters_sorts_and_top_producers() {
+    use mongodb::bson::{doc, Bson, Document};
+
+    fn collect_stages(val: &Bson, out: &mut Vec<String>) {
+        match val {
+            Bson::Document(d) => {
+                if let Ok(stage) = d.get_str("stage") {
+                    out.push(stage.to_string());
+                }
+                for (k, v) in d {
+                    // Skip candidate plans that MongoDB evaluated and rejected
+                    if k == "rejectedPlans" || k == "allPlansExecution" {
+                        continue;
+                    }
+                    collect_stages(v, out);
+                }
+            }
+            Bson::Array(arr) => {
+                for item in arr {
+                    collect_stages(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    with_test_app(15, |ctx| async move {
+        let db = &ctx.db.database;
+
+        // Fetch an existing society_id in thirumanagalam for compound index checks
+        let sample_doc = db
+            .collection::<Document>("records_thirumanagalam")
+            .find_one(doc! {})
+            .await
+            .unwrap()
+            .unwrap();
+        let society_id = sample_doc.get_str("society_id").unwrap().to_string();
+
+        let ci_collation = doc! { "locale": "en", "strength": 2 };
+
+        let explain_cases: Vec<(&str, Vec<Document>, Option<Document>)> = vec![
+            (
+                "tab=in_milk",
+                vec![doc! { "$match": { "milch_animals_in_milk": { "$gt": 0 } } }],
+                None,
+            ),
+            (
+                "tab=multi_service",
+                vec![doc! { "$match": { "services_count": { "$gte": 5 } } }],
+                None,
+            ),
+            (
+                "sort=in_milk",
+                vec![doc! { "$sort": { "milch_animals_in_milk": -1 } }, doc! { "$limit": 10 }],
+                None,
+            ),
+            (
+                "sort=dry",
+                vec![doc! { "$sort": { "milch_animals_dry": -1 } }, doc! { "$limit": 10 }],
+                None,
+            ),
+            (
+                "sort=services",
+                vec![doc! { "$sort": { "services_count": -1 } }, doc! { "$limit": 10 }],
+                None,
+            ),
+            (
+                "sort=name",
+                vec![doc! { "$sort": { "member_name": 1 } }, doc! { "$limit": 10 }],
+                Some(ci_collation.clone()),
+            ),
+            (
+                "sort=member_number",
+                vec![doc! { "$sort": { "member_number": 1 } }, doc! { "$limit": 10 }],
+                Some(ci_collation.clone()),
+            ),
+            (
+                "sort=society",
+                vec![
+                    doc! { "$sort": { "society_name": 1, "sl_no": 1 } },
+                    doc! { "$limit": 10 },
+                ],
+                Some(ci_collation),
+            ),
+            (
+                "top_producers_village",
+                vec![
+                    doc! { "$sort": { "milk_quantity_liters": -1 } },
+                    doc! { "$limit": 10 },
+                ],
+                None,
+            ),
+            (
+                "top_producers_society",
+                vec![
+                    doc! { "$match": { "society_id": &society_id } },
+                    doc! { "$sort": { "milk_quantity_liters": -1 } },
+                    doc! { "$limit": 10 },
+                ],
+                None,
+            ),
+        ];
+
+        for (label, pipeline, collation) in explain_cases {
+            let mut aggregate_cmd = doc! {
+                "aggregate": "records_thirumanagalam",
+                "pipeline": pipeline,
+                "cursor": {}
+            };
+            if let Some(c) = collation {
+                aggregate_cmd.insert("collation", c);
+            }
+            let explain_res = db
+                .run_command(doc! {
+                    "explain": aggregate_cmd,
+                    "verbosity": "executionStats",
+                })
+                .await
+                .unwrap_or_else(|e| panic!("explain failed for {label}: {e}"));
+
+            let mut stages = Vec::new();
+            collect_stages(&Bson::Document(explain_res.clone()), &mut stages);
+            assert!(
+                stages.iter().any(|s| s == "IXSCAN"),
+                "expected IXSCAN for {label}, got stages={stages:?}"
+            );
+            assert!(
+                !stages.iter().any(|s| s == "COLLSCAN"),
+                "unexpected COLLSCAN for {label}, got stages={stages:?}"
+            );
+            assert!(
+                !stages.iter().any(|s| s == "SORT"),
+                "unexpected in-memory SORT for {label}, got stages={stages:?}"
+            );
+        }
     })
     .await;
 }

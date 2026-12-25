@@ -14,7 +14,7 @@ use crate::{
     auth::AuthUser,
     error::AppError,
     models::{BmcDoc, DistrictDoc, MilkSocietyDoc, UnionDoc, VillageDoc},
-    routes::records::{bson_f64, bson_u64, services_count_expr, MULTI_VILLAGE_CONCURRENCY},
+    routes::records::{bson_f64, bson_u64, MULTI_VILLAGE_CONCURRENCY},
     schema::{slugify_key, validate_slug_id},
     AppState,
 };
@@ -126,7 +126,7 @@ async fn compute_society_stats(
             "total_milk": { "$sum": "$milk_quantity_liters" },
             "in_milk": { "$sum": "$milch_animals_in_milk" },
             "dry": { "$sum": "$milch_animals_dry" },
-            "services_count": { "$sum": services_count_expr() },
+            "services_count": { "$sum": "$services_count" },
         }
     });
 
