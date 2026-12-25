@@ -152,11 +152,28 @@ async fn login_as(app: &Router, username: &str, password: &str) -> (String, Valu
 }
 
 fn build_multipart_body(field_name: &str, filename: &str, file_bytes: &[u8]) -> (String, Vec<u8>) {
+    build_multipart_with_fields(&[], field_name, filename, file_bytes)
+}
+
+fn build_multipart_with_fields(
+    fields: &[(&str, &str)],
+    file_field: &str,
+    filename: &str,
+    file_bytes: &[u8],
+) -> (String, Vec<u8>) {
     let boundary = "----AavinMembaduIntegrationBoundary7f3a";
     let mut out = Vec::new();
+    for (name, value) in fields {
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
     out.extend_from_slice(
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
         )
         .as_bytes(),
     );
@@ -783,25 +800,64 @@ async fn test_excel_import_and_csv_xlsx_pdf_exports() {
         .await;
         assert_eq!(prev_st, StatusCode::OK, "{}", String::from_utf8_lossy(&prev_raw));
         let preview: Value = serde_json::from_slice(&prev_raw).unwrap();
+        assert_eq!(preview["total_rows"], 2);
+        assert_eq!(preview["preview_limit"], 200);
         assert_eq!(preview["new_count"], 2);
         let rows = preview["rows"].as_array().unwrap();
         assert_eq!(rows[0]["society_id"], "thm-soc-02");
         assert_eq!(rows[0]["services"]["custom_calf_nutrition"]["received"], true);
+        // Preview rows must be sparse (omit received=false service keys)
+        let row0_svcs = rows[0]["services"].as_object().unwrap();
+        assert_eq!(row0_svcs.len(), 2);
+        assert!(row0_svcs.values().all(|v| v["received"] == true));
+        let row1_svcs = rows[1]["services"].as_object().unwrap();
+        assert_eq!(row1_svcs.len(), 1);
+        assert!(!row1_svcs.contains_key("kcc_loan"));
 
-        let (commit_st, _, commit_body) = send_json(
+        let (commit_ct, commit_raw_req) = build_multipart_with_fields(
+            &[("mode", "upsert"), ("village_id", "thirumanagalam")],
+            "file",
+            "societies_batch.xlsx",
+            &xlsx_bytes,
+        );
+        let (commit_st, _, commit_raw_res) = send_raw(
             &ctx.app,
             Method::POST,
             "/api/records/import/commit",
             Some(&thm_token),
-            Some(json!({
-                "mode": "upsert",
-                "village_id": "thirumanagalam",
-                "rows": preview["rows"]
-            })),
+            Some(&commit_ct),
+            commit_raw_req,
         )
         .await;
-        assert_eq!(commit_st, StatusCode::OK, "{commit_body}");
+        assert_eq!(
+            commit_st,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&commit_raw_res)
+        );
+        let commit_body: Value = serde_json::from_slice(&commit_raw_res).unwrap();
         assert_eq!(commit_body["inserted"], 2);
+
+        // Verify persisted MongoDB document has all 24 canonical + custom scheme service keys normalized
+        let persisted_doc = ctx
+            .db
+            .records_collection("thirumanagalam")
+            .find_one(mongodb::bson::doc! { "member_number": "THM-IMP-801" })
+            .await
+            .unwrap()
+            .expect("THM-IMP-801 persisted in MongoDB");
+        assert_eq!(persisted_doc.services.len(), 25);
+        assert!(persisted_doc.services["kcc_loan"].received);
+        assert_eq!(
+            persisted_doc.services["kcc_loan"].detail.as_deref(),
+            Some("Yes - Rs 50000")
+        );
+        assert!(persisted_doc.services["custom_calf_nutrition"].received);
+        assert!(!persisted_doc.services["milk_testing"].received);
+        assert_eq!(
+            aavin_membadu_backend::models::count_received_services(&persisted_doc.services),
+            2
+        );
 
         // CSV export neutralizes dangerous formula prefix while preserving UTF-8 BOM
         let (csv_st, csv_headers, csv_bytes) = send_raw(
@@ -2610,6 +2666,101 @@ async fn test_records_include_summary_skips_aggregation_and_preserves_pagination
             .await;
         assert_eq!(st_forb, StatusCode::FORBIDDEN);
         assert_eq!(agg_forb, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_large_30k_xlsx_import_preview_bounded_and_multipart_commit_succeeds() {
+    with_test_app(10, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        let headers = [
+            "Sl. No.",
+            "Member Number",
+            "Member Name",
+            "Quantity of Milk Poured (Ltrs)",
+            "In Milk",
+            "Dry",
+            "KCC Loan",
+        ];
+        for (c, h) in headers.iter().enumerate() {
+            ws.write_string(0, c as u16, *h).unwrap();
+        }
+        for i in 1..=30_000_u32 {
+            ws.write_number(i, 0, f64::from(i)).unwrap();
+            ws.write_string(i, 1, format!("BULK30K-{i:05}")).unwrap();
+            ws.write_string(i, 2, format!("Bulk Producer {i}")).unwrap();
+            ws.write_number(i, 3, 21.5).unwrap();
+            ws.write_number(i, 4, 2.0).unwrap();
+            ws.write_number(i, 5, 1.0).unwrap();
+            if i % 10 == 0 {
+                ws.write_string(i, 6, "Yes").unwrap();
+            } else {
+                ws.write_string(i, 6, "No").unwrap();
+            }
+        }
+        let xlsx_bytes = wb.save_to_buffer().expect("build 30k xlsx");
+        assert!(xlsx_bytes.len() < 25 * 1024 * 1024);
+
+        let (prev_ct, prev_req) = build_multipart_body("file", "bulk_30k.xlsx", &xlsx_bytes);
+        let (prev_st, _, prev_raw) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records/import/preview?village_id=thirumanagalam",
+            Some(&admin_token),
+            Some(&prev_ct),
+            prev_req,
+        )
+        .await;
+        assert_eq!(prev_st, StatusCode::OK, "{}", String::from_utf8_lossy(&prev_raw));
+        assert!(
+            prev_raw.len() < 250 * 1024,
+            "preview JSON must stay under 250 KiB, got {} bytes",
+            prev_raw.len()
+        );
+        let preview: Value = serde_json::from_slice(&prev_raw).unwrap();
+        assert_eq!(preview["total_rows"], 30_000);
+        assert_eq!(preview["preview_limit"], 200);
+        assert_eq!(preview["new_count"], 30_000);
+        assert_eq!(preview["existing_count"], 0);
+        let rows = preview["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 200);
+        assert!(rows.iter().all(|r| {
+            r["services"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|v| v["received"] == true)
+        }));
+
+        let (commit_ct, commit_req) = build_multipart_with_fields(
+            &[("mode", "upsert"), ("village_id", "thirumanagalam")],
+            "file",
+            "bulk_30k.xlsx",
+            &xlsx_bytes,
+        );
+        let (commit_st, _, commit_raw) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records/import/commit",
+            Some(&admin_token),
+            Some(&commit_ct),
+            commit_req,
+        )
+        .await;
+        assert_eq!(
+            commit_st,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&commit_raw)
+        );
+        let commit_body: Value = serde_json::from_slice(&commit_raw).unwrap();
+        assert_eq!(commit_body["inserted"], 30_000);
+        assert_eq!(commit_body["updated"], 0);
+        assert_eq!(commit_body["skipped"], 0);
     })
     .await;
 }

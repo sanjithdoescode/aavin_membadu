@@ -28,9 +28,9 @@ use crate::{
     error::AppError,
     models::{
         count_received_services, normalize_services_with_custom, BulkDeleteRequest,
-        CustomSchemeDoc, ImportCommitRequest, ImportCommitResponse, ImportPreviewResponse,
-        ImportRowCandidate, MatchedColumnInfo, MemberRecordDoc, MemberRecordDto, MilkSocietyDoc,
-        PaginationMeta, ServiceEntry, UpsertMemberRequest,
+        CustomSchemeDoc, ImportCommitResponse, ImportPreviewResponse, ImportRowCandidate,
+        MatchedColumnInfo, MemberRecordDoc, MemberRecordDto, MilkSocietyDoc, PaginationMeta,
+        ServiceEntry, UpsertMemberRequest,
     },
     pdf::build_records_pdf,
     schema::{
@@ -1470,11 +1470,32 @@ fn find_matching_society<'a>(
     })
 }
 
+pub const IMPORT_PREVIEW_LIMIT: usize = 200;
+
+struct ParsedSpreadsheet {
+    sheets_detected: Vec<String>,
+    matched_columns: Vec<MatchedColumnInfo>,
+    rows: Vec<ImportRowCandidate>,
+    skipped_rows: usize,
+}
+
+async fn fetch_next_sl_no(col_raw: &mongodb::Collection<Document>) -> Result<i64, AppError> {
+    let max_sl_doc = col_raw
+        .find_one(doc! {})
+        .sort(doc! { "sl_no": -1 })
+        .projection(doc! { "_id": 0, "sl_no": 1 })
+        .await?;
+    let max_sl = max_sl_doc
+        .as_ref()
+        .map(|d| bson_i64(d, "sl_no"))
+        .unwrap_or(0);
+    Ok(max_sl.max(0) + 1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_sheet_rows(
     sheet_name: &str,
     raw_rows: &[Vec<String>],
-    existing_member_numbers: &HashSet<String>,
     societies: &[MilkSocietyDoc],
     default_society: &MilkSocietyDoc,
     custom_schemes: &[CustomSchemeDoc],
@@ -1625,7 +1646,10 @@ fn parse_sheet_rows(
                         .unwrap_or(0);
                 }
                 service_key => {
-                    svc_map.insert(service_key.to_string(), parse_service_cell(val));
+                    let entry = parse_service_cell(val);
+                    if entry.received {
+                        svc_map.insert(service_key.to_string(), entry);
+                    }
                 }
             }
         }
@@ -1655,12 +1679,6 @@ fn parse_sheet_rows(
             cur
         });
 
-        let status = if existing_member_numbers.contains(&member_number) {
-            "existing".to_string()
-        } else {
-            "new".to_string()
-        };
-
         parsed.push(ImportRowCandidate {
             row_number: row_num,
             sheet_name: sheet_name.to_string(),
@@ -1672,13 +1690,88 @@ fn parse_sheet_rows(
             milk_quantity_liters: (milk_qty * 100.0).round() / 100.0,
             milch_animals_in_milk: in_milk,
             milch_animals_dry: dry,
-            services: normalize_services_with_custom(Some(svc_map), custom_schemes),
-            status,
+            services: svc_map,
+            status: "new".to_string(),
             warnings,
         });
     }
 
     parsed
+}
+
+fn parse_spreadsheet_bytes(
+    filename: &str,
+    file_bytes: &[u8],
+    societies: &[MilkSocietyDoc],
+    default_society: &MilkSocietyDoc,
+    custom_schemes: &[CustomSchemeDoc],
+    initial_next_sl: i64,
+) -> Result<ParsedSpreadsheet, AppError> {
+    let mut next_sl = initial_next_sl;
+    let mut sheets_detected = Vec::new();
+    let mut matched_columns = Vec::new();
+    let mut all_rows = Vec::new();
+    let mut skipped_rows = 0_usize;
+
+    let lower_name = filename.to_lowercase();
+    if lower_name.ends_with(".csv") {
+        let sheet_name = filename.to_string();
+        sheets_detected.push(sheet_name.clone());
+        let mut rdr = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(Cursor::new(file_bytes));
+
+        let mut matrix = Vec::new();
+        for record in rdr.records() {
+            let rec = record.map_err(|e| AppError::BadRequest(format!("CSV parse error: {e}")))?;
+            matrix.push(rec.iter().map(|s| s.trim().to_string()).collect());
+        }
+
+        all_rows.extend(parse_sheet_rows(
+            &sheet_name,
+            &matrix,
+            societies,
+            default_society,
+            custom_schemes,
+            &mut matched_columns,
+            &mut next_sl,
+            &mut skipped_rows,
+        ));
+    } else {
+        let mut workbook = open_workbook_auto_from_rs(Cursor::new(file_bytes))
+            .map_err(|e| AppError::BadRequest(format!("Could not read spreadsheet: {e}")))?;
+
+        let sheet_names = workbook.sheet_names().to_owned();
+        for sheet_name in sheet_names {
+            if let Ok(range) = workbook.worksheet_range(&sheet_name) {
+                sheets_detected.push(sheet_name.clone());
+                let matrix: Vec<Vec<String>> = range
+                    .rows()
+                    .map(|row| row.iter().map(cell_to_string).collect())
+                    .collect();
+
+                let label = format!("{filename} · {sheet_name}");
+                all_rows.extend(parse_sheet_rows(
+                    &label,
+                    &matrix,
+                    societies,
+                    default_society,
+                    custom_schemes,
+                    &mut matched_columns,
+                    &mut next_sl,
+                    &mut skipped_rows,
+                ));
+            }
+        }
+    }
+
+    Ok(ParsedSpreadsheet {
+        sheets_detected,
+        matched_columns,
+        rows: all_rows,
+        skipped_rows,
+    })
 }
 
 pub async fn import_preview(
@@ -1716,7 +1809,7 @@ pub async fn import_preview(
 
     if file_bytes.is_empty() {
         return Err(AppError::BadRequest(
-            "Please attach an .xlsx, .xls, or .csv file".to_string(),
+            "Please attach an .xlsx, .xls, .ods, or .csv file".to_string(),
         ));
     }
 
@@ -1724,79 +1817,19 @@ pub async fn import_preview(
         .db
         .database
         .collection::<Document>(&format!("records_{target_village}"));
-    let max_sl_doc = col_raw
-        .find_one(doc! {})
-        .sort(doc! { "sl_no": -1 })
-        .projection(doc! { "_id": 0, "sl_no": 1 })
-        .await?;
-    let max_sl = max_sl_doc
-        .as_ref()
-        .map(|d| bson_i64(d, "sl_no"))
-        .unwrap_or(0);
-    let mut next_sl = max_sl.max(0) + 1;
+    let next_sl = fetch_next_sl_no(&col_raw).await?;
 
-    let empty_existing: HashSet<String> = HashSet::new();
-    let mut sheets_detected = Vec::new();
-    let mut matched_columns = Vec::new();
-    let mut all_rows = Vec::new();
-    let mut skipped_rows = 0_usize;
+    let parsed = parse_spreadsheet_bytes(
+        &filename,
+        &file_bytes,
+        &societies,
+        &default_society,
+        &custom_schemes,
+        next_sl,
+    )?;
 
-    let lower_name = filename.to_lowercase();
-    if lower_name.ends_with(".csv") {
-        let sheet_name = filename.clone();
-        sheets_detected.push(sheet_name.clone());
-        let mut rdr = csv::ReaderBuilder::new()
-            .has_headers(false)
-            .flexible(true)
-            .from_reader(Cursor::new(&file_bytes));
-
-        let mut matrix = Vec::new();
-        for record in rdr.records() {
-            let rec = record.map_err(|e| AppError::BadRequest(format!("CSV parse error: {e}")))?;
-            matrix.push(rec.iter().map(|s| s.trim().to_string()).collect());
-        }
-
-        all_rows.extend(parse_sheet_rows(
-            &sheet_name,
-            &matrix,
-            &empty_existing,
-            &societies,
-            &default_society,
-            &custom_schemes,
-            &mut matched_columns,
-            &mut next_sl,
-            &mut skipped_rows,
-        ));
-    } else {
-        let mut workbook = open_workbook_auto_from_rs(Cursor::new(file_bytes))
-            .map_err(|e| AppError::BadRequest(format!("Could not read spreadsheet: {e}")))?;
-
-        let sheet_names = workbook.sheet_names().to_owned();
-        for sheet_name in sheet_names {
-            if let Ok(range) = workbook.worksheet_range(&sheet_name) {
-                sheets_detected.push(sheet_name.clone());
-                let matrix: Vec<Vec<String>> = range
-                    .rows()
-                    .map(|row| row.iter().map(cell_to_string).collect())
-                    .collect();
-
-                let label = format!("{filename} · {sheet_name}");
-                all_rows.extend(parse_sheet_rows(
-                    &label,
-                    &matrix,
-                    &empty_existing,
-                    &societies,
-                    &default_society,
-                    &custom_schemes,
-                    &mut matched_columns,
-                    &mut next_sl,
-                    &mut skipped_rows,
-                ));
-            }
-        }
-    }
-
-    let candidate_numbers: Vec<String> = all_rows
+    let candidate_numbers: Vec<String> = parsed
+        .rows
         .iter()
         .map(|r| r.member_number.clone())
         .collect::<HashSet<String>>()
@@ -1816,53 +1849,136 @@ pub async fn import_preview(
         }
     }
 
-    for row in &mut all_rows {
+    let total_rows = parsed.rows.len();
+    let existing_count = parsed
+        .rows
+        .iter()
+        .filter(|r| existing_member_numbers.contains(&r.member_number))
+        .count();
+    let new_count = total_rows - existing_count;
+
+    let mut preview_rows = parsed.rows;
+    preview_rows.truncate(IMPORT_PREVIEW_LIMIT);
+    for row in &mut preview_rows {
         if existing_member_numbers.contains(&row.member_number) {
             row.status = "existing".to_string();
         }
     }
 
-    let new_count = all_rows.iter().filter(|r| r.status == "new").count();
-    let existing_count = all_rows.len() - new_count;
-
     Ok(Json(ImportPreviewResponse {
         filename,
-        sheets_detected,
-        matched_columns,
-        rows: all_rows,
+        sheets_detected: parsed.sheets_detected,
+        matched_columns: parsed.matched_columns,
+        rows: preview_rows,
+        total_rows,
+        preview_limit: IMPORT_PREVIEW_LIMIT,
         new_count,
         existing_count,
-        skipped_rows,
+        skipped_rows: parsed.skipped_rows,
     }))
 }
 
 pub async fn import_commit(
     auth: AuthUser,
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<ImportCommitRequest>,
+    mut multipart: Multipart,
 ) -> Result<Json<ImportCommitResponse>, AppError> {
+    let mut filename = String::new();
+    let mut file_bytes = Vec::new();
+    let mut mode = "upsert".to_string();
+    let mut village_id: Option<String> = None;
+    let mut default_society_id: Option<String> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Invalid multipart upload: {e}")))?
+    {
+        match field.name() {
+            Some("file") => {
+                filename = field.file_name().unwrap_or("upload.xlsx").to_string();
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("Failed reading uploaded file: {e}")))?;
+                file_bytes = bytes.to_vec();
+            }
+            Some("mode") => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("Invalid mode field: {e}")))?;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    mode = trimmed.to_string();
+                }
+            }
+            Some("village_id") => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("Invalid village_id field: {e}")))?;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && trimmed != "all" {
+                    village_id = Some(trimmed.to_string());
+                }
+            }
+            Some("default_society_id") => {
+                let text = field.text().await.map_err(|e| {
+                    AppError::BadRequest(format!("Invalid default_society_id field: {e}"))
+                })?;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && trimmed != "all" {
+                    default_society_id = Some(trimmed.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if file_bytes.is_empty() {
+        return Err(AppError::BadRequest(
+            "Please attach an .xlsx, .xls, .ods, or .csv file".to_string(),
+        ));
+    }
+
     let all_village_ids = load_all_village_ids(&state).await?;
     let target_village =
-        auth.resolve_target_village(payload.village_id.as_deref(), &all_village_ids)?;
+        auth.resolve_target_village(village_id.as_deref(), &all_village_ids)?;
     let societies = load_societies_for_villages(&state, std::slice::from_ref(&target_village)).await?;
     let default_society = resolve_village_society(
         &state,
         &target_village,
-        payload.default_society_id.as_deref(),
+        default_society_id.as_deref(),
         &auth,
     )
     .await?;
     let custom_schemes = load_custom_schemes(&state).await?;
 
+    let col_raw = state
+        .db
+        .database
+        .collection::<Document>(&format!("records_{target_village}"));
+    let next_sl = fetch_next_sl_no(&col_raw).await?;
+
+    let parsed = parse_spreadsheet_bytes(
+        &filename,
+        &file_bytes,
+        &societies,
+        &default_society,
+        &custom_schemes,
+        next_sl,
+    )?;
+
     let col = state.db.records_collection(&target_village);
-    let upsert_existing = payload.mode == "upsert";
+    let upsert_existing = mode == "upsert";
     let now = Utc::now();
 
     let mut inserted = 0_usize;
     let mut updated = 0_usize;
     let mut skipped = 0_usize;
 
-    for row in payload.rows {
+    for row in parsed.rows {
         let member_number = row.member_number.trim().to_string();
         let member_name = row.member_name.trim().to_string();
         if member_number.is_empty()
@@ -2423,5 +2539,172 @@ mod tests {
         };
         let val_with = serde_json::to_value(&with_summary).unwrap();
         assert!(val_with.get("summary").is_some());
+    }
+
+    fn test_society() -> MilkSocietyDoc {
+        MilkSocietyDoc {
+            id: ObjectId::new(),
+            society_id: "thm-soc-01".to_string(),
+            code: "THM-SOC-01".to_string(),
+            name: "Thirumanagalam Main Society".to_string(),
+            tamil_name: "திருமங்கலம்".to_string(),
+            village_id: "thirumanagalam".to_string(),
+            village_name: "Thirumanagalam".to_string(),
+            bmc_code: "BMC-THM".to_string(),
+            union_code: "MDMPU".to_string(),
+            district_code: "MDU".to_string(),
+            active: true,
+            created_by: "admin".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn parse_spreadsheet_bytes_omits_false_services_and_normalizes_identically() {
+        let society = test_society();
+        let custom_scheme = CustomSchemeDoc {
+            id: ObjectId::new(),
+            key: "custom_calf_nutrition".to_string(),
+            code: "CS-01".to_string(),
+            label: "Calf Nutrition Kit".to_string(),
+            tamil_label: String::new(),
+            category: "Other / Custom".to_string(),
+            description: String::new(),
+            effective_from: "2026-01-01".to_string(),
+            active: true,
+            created_by: "admin".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let csv_data = "\
+Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC Loan,Milk Testing,Calf Nutrition Kit\n\
+1,M-001,Selvi,25.5,2,1,Yes - Rs 50000,No,Yes\n\
+2,M-002,Murugan,12.0,1,0,No,0,\n";
+
+        let parsed = parse_spreadsheet_bytes(
+            "sparse_test.csv",
+            csv_data.as_bytes(),
+            std::slice::from_ref(&society),
+            &society,
+            std::slice::from_ref(&custom_scheme),
+            1,
+        )
+        .expect("parse csv");
+
+        assert_eq!(parsed.rows.len(), 2);
+
+        // Row 0 should only contain received=true keys: kcc_loan and custom_calf_nutrition
+        let row0 = &parsed.rows[0];
+        assert_eq!(row0.services.len(), 2);
+        assert!(row0.services.values().all(|e| e.received));
+        assert_eq!(
+            row0.services.get("kcc_loan").and_then(|e| e.detail.as_deref()),
+            Some("Yes - Rs 50000")
+        );
+        assert!(row0.services.get("custom_calf_nutrition").is_some_and(|e| e.received));
+        assert!(!row0.services.contains_key("milk_testing"));
+
+        // Row 1 has no received services -> completely empty map
+        let row1 = &parsed.rows[1];
+        assert!(row1.services.is_empty());
+
+        // Serialized JSON for preview rows must never contain `"received":false`
+        let serialized = serde_json::to_string(&parsed.rows).unwrap();
+        assert!(!serialized.contains("\"received\":false"));
+
+        // Normalizing sparse services before DB write produces all 24 canonical keys + 1 active custom scheme
+        let normalized =
+            normalize_services_with_custom(Some(row0.services.clone()), std::slice::from_ref(&custom_scheme));
+        assert_eq!(normalized.len(), SERVICE_COLUMNS.len() + 1);
+        assert!(normalized["kcc_loan"].received);
+        assert_eq!(normalized["kcc_loan"].detail.as_deref(), Some("Yes - Rs 50000"));
+        assert!(normalized["custom_calf_nutrition"].received);
+        assert!(!normalized["milk_testing"].received);
+        assert_eq!(count_received_services(&normalized), 2);
+    }
+
+    #[test]
+    fn import_preview_30k_row_xlsx_is_bounded_and_under_250_kib() {
+        let society = test_society();
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        let headers = [
+            "Sl. No.",
+            "Member Number",
+            "Member Name",
+            "Quantity of Milk Poured (Ltrs)",
+            "In Milk",
+            "Dry",
+            "KCC Loan",
+            "Cattle Feed",
+        ];
+        for (c, h) in headers.iter().enumerate() {
+            ws.write_string(0, c as u16, *h).unwrap();
+        }
+        for i in 1..=30_000_u32 {
+            ws.write_number(i, 0, f64::from(i)).unwrap();
+            ws.write_string(i, 1, format!("MEM-{i:05}")).unwrap();
+            ws.write_string(i, 2, format!("Producer {i}")).unwrap();
+            ws.write_number(i, 3, 18.5).unwrap();
+            ws.write_number(i, 4, 2.0).unwrap();
+            ws.write_number(i, 5, 1.0).unwrap();
+            if i % 5 == 0 {
+                ws.write_string(i, 6, "Yes").unwrap();
+            } else {
+                ws.write_string(i, 6, "No").unwrap();
+            }
+            if i % 3 == 0 {
+                ws.write_string(i, 7, "50kg").unwrap();
+            }
+        }
+        let xlsx_bytes = wb.save_to_buffer().expect("build 30k xlsx");
+        assert!(
+            xlsx_bytes.len() < 25 * 1024 * 1024,
+            "30k xlsx must be under 25 MiB, got {} bytes",
+            xlsx_bytes.len()
+        );
+
+        let parsed = parse_spreadsheet_bytes(
+            "bulk_30k.xlsx",
+            &xlsx_bytes,
+            std::slice::from_ref(&society),
+            &society,
+            &[],
+            1,
+        )
+        .expect("parse 30k xlsx");
+
+        let total_rows = parsed.rows.len();
+        assert_eq!(total_rows, 30_000);
+
+        let mut preview_rows = parsed.rows;
+        preview_rows.truncate(IMPORT_PREVIEW_LIMIT);
+        assert_eq!(preview_rows.len(), IMPORT_PREVIEW_LIMIT);
+        assert!(preview_rows
+            .iter()
+            .all(|r| r.services.values().all(|e| e.received)));
+
+        let response = ImportPreviewResponse {
+            filename: "bulk_30k.xlsx".to_string(),
+            sheets_detected: parsed.sheets_detected,
+            matched_columns: parsed.matched_columns,
+            rows: preview_rows,
+            total_rows,
+            preview_limit: IMPORT_PREVIEW_LIMIT,
+            new_count: total_rows,
+            existing_count: 0,
+            skipped_rows: parsed.skipped_rows,
+        };
+
+        let json_bytes = serde_json::to_vec(&response).unwrap();
+        assert!(
+            json_bytes.len() < 250 * 1024,
+            "Bounded preview JSON must be under 250 KiB, got {} bytes",
+            json_bytes.len()
+        );
+        let json_str = String::from_utf8(json_bytes).unwrap();
+        assert!(!json_str.contains("\"received\":false"));
     }
 }

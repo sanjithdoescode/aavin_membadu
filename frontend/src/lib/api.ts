@@ -3,7 +3,6 @@ import type {
   CustomScheme,
   ImportCommitResponse,
   ImportPreviewResponse,
-  ImportRowCandidate,
   MemberRecord,
   MilkSocietyInfo,
   OrgHierarchyResponse,
@@ -215,14 +214,21 @@ export async function previewSpreadsheetImport(
 }
 
 export async function commitSpreadsheetImport(
+  file: File,
   mode: "upsert" | "skip_existing",
-  rows: ImportRowCandidate[],
   village_id?: string,
   default_society_id?: string,
 ): Promise<ImportCommitResponse> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("mode", mode);
+  if (village_id && village_id !== "all") form.append("village_id", village_id);
+  if (default_society_id && default_society_id !== "all") {
+    form.append("default_society_id", default_society_id);
+  }
   return request<ImportCommitResponse>("/api/records/import/commit", {
     method: "POST",
-    body: JSON.stringify({ mode, rows, village_id, default_society_id }),
+    body: form,
   });
 }
 

@@ -360,6 +360,8 @@ export type ImportPreviewResponse = {
   sheets_detected: string[];
   matched_columns: MatchedColumnInfo[];
   rows: ImportRowCandidate[];
+  total_rows: number;
+  preview_limit: number;
   new_count: number;
   existing_count: number;
   skipped_rows: number;
