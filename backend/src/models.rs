@@ -332,6 +332,8 @@ pub struct MemberRecordDoc {
     pub milk_quantity_liters: f64,
     pub milch_animals_in_milk: u32,
     pub milch_animals_dry: u32,
+    #[serde(default)]
+    pub services_count: u32,
     pub services: BTreeMap<String, ServiceEntry>,
     pub source_sheet: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

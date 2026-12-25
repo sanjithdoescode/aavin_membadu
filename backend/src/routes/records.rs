@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::AuthUser,
-    db::Db,
+    db::{case_insensitive_collation, Db},
     error::AppError,
     models::{
         count_received_services, normalize_services_with_custom, BulkDeleteRequest,
@@ -356,9 +356,7 @@ fn build_record_filter_doc(
     match tab.unwrap_or("all") {
         "high_yield" => conditions.push(doc! { "milk_quantity_liters": { "$gte": 80.0 } }),
         "in_milk" => conditions.push(doc! { "milch_animals_in_milk": { "$gt": 0 } }),
-        "multi_service" => {
-            conditions.push(doc! { "$expr": { "$gte": [services_count_expr(), 5] } })
-        }
+        "multi_service" => conditions.push(doc! { "services_count": { "$gte": 5 } }),
         _ => {}
     }
 
@@ -455,45 +453,22 @@ fn is_default_sort_key(sort_key: &str) -> bool {
     )
 }
 
-fn build_sort_stages(sort_key: &str, desc: bool) -> (Vec<Document>, Vec<Document>) {
+fn needs_case_insensitive_collation(sort_key: &str) -> bool {
+    matches!(sort_key, "name" | "member_number" | "society")
+}
+
+fn build_sort_stages(sort_key: &str, desc: bool) -> Vec<Document> {
     let dir = if desc { -1 } else { 1 };
     match sort_key {
-        "name" => (
-            vec![
-                doc! { "$addFields": { "_sort_key": { "$toLower": { "$ifNull": ["$member_name", ""] } } } },
-                doc! { "$sort": { "_sort_key": dir } },
-            ],
-            vec![doc! { "$unset": "_sort_key" }],
-        ),
-        "member_number" => (
-            vec![
-                doc! { "$addFields": { "_sort_key": { "$toLower": { "$ifNull": ["$member_number", ""] } } } },
-                doc! { "$sort": { "_sort_key": dir } },
-            ],
-            vec![doc! { "$unset": "_sort_key" }],
-        ),
-        "society" => (
-            vec![
-                doc! { "$addFields": { "_sort_key": { "$toLower": { "$ifNull": ["$society_name", ""] } } } },
-                doc! { "$sort": { "_sort_key": dir, "sl_no": dir } },
-            ],
-            vec![doc! { "$unset": "_sort_key" }],
-        ),
-        "milk" => (vec![doc! { "$sort": { "milk_quantity_liters": dir } }], vec![]),
-        "in_milk" => (
-            vec![doc! { "$sort": { "milch_animals_in_milk": dir } }],
-            vec![],
-        ),
-        "dry" => (vec![doc! { "$sort": { "milch_animals_dry": dir } }], vec![]),
-        "services" => (
-            vec![
-                doc! { "$addFields": { "_sort_services": services_count_expr() } },
-                doc! { "$sort": { "_sort_services": dir } },
-            ],
-            vec![doc! { "$unset": "_sort_services" }],
-        ),
-        "updated" => (vec![doc! { "$sort": { "updated_at": dir } }], vec![]),
-        _ => (vec![doc! { "$sort": { "sl_no": dir } }], vec![]),
+        "name" => vec![doc! { "$sort": { "member_name": dir } }],
+        "member_number" => vec![doc! { "$sort": { "member_number": dir } }],
+        "society" => vec![doc! { "$sort": { "society_name": dir, "sl_no": dir } }],
+        "milk" => vec![doc! { "$sort": { "milk_quantity_liters": dir } }],
+        "in_milk" => vec![doc! { "$sort": { "milch_animals_in_milk": dir } }],
+        "dry" => vec![doc! { "$sort": { "milch_animals_dry": dir } }],
+        "services" => vec![doc! { "$sort": { "services_count": dir } }],
+        "updated" => vec![doc! { "$sort": { "updated_at": dir } }],
+        _ => vec![doc! { "$sort": { "sl_no": dir } }],
     }
 }
 
@@ -564,14 +539,12 @@ async fn fetch_village_summary(
 ) -> Result<VillageSummaryAgg, AppError> {
     let _ = VILLAGE_SUMMARY_AGG_COUNT.try_with(|c| c.set(c.get() + 1));
     let col = db.records_collection(village_id);
-    let svc_expr = services_count_expr();
 
     let mut pipeline = Vec::with_capacity(3);
     if !scope_match.is_empty() {
         pipeline.push(doc! { "$match": scope_match });
     }
-    // Group once per society so `services_count_expr()` is evaluated once per document
-    // instead of once per $facet branch, then roll up overview + per-society via $facet.
+    // Group once per society using persisted services_count, then roll up overview + per-society via $facet.
     pipeline.push(doc! {
         "$group": {
             "_id": { "$ifNull": ["$society_id", ""] },
@@ -579,7 +552,7 @@ async fn fetch_village_summary(
             "total_milk_liters": { "$sum": "$milk_quantity_liters" },
             "in_milk": { "$sum": "$milch_animals_in_milk" },
             "dry": { "$sum": "$milch_animals_dry" },
-            "services_availed": { "$sum": svc_expr },
+            "services_availed": { "$sum": "$services_count" },
             "max_sl": { "$max": "$sl_no" },
             "source_sheets": { "$addToSet": "$source_sheet" }
         }
@@ -690,23 +663,23 @@ async fn fetch_village_page_docs(
         return Ok(Vec::new());
     }
     let col = db.records_collection(village_id);
-    let (pre_sort, post_limit) = build_sort_stages(sort_key, desc);
-    let mut pipeline = Vec::with_capacity(pre_sort.len() + post_limit.len() + 3);
+    let sort_stages = build_sort_stages(sort_key, desc);
+    let mut pipeline = Vec::with_capacity(sort_stages.len() + 3);
 
     if !filter.is_empty() {
         pipeline.push(doc! { "$match": filter });
     }
-    pipeline.extend(pre_sort);
+    pipeline.extend(sort_stages);
     if skip > 0 {
         pipeline.push(doc! { "$skip": skip as i64 });
     }
     pipeline.push(doc! { "$limit": limit as i64 });
-    pipeline.extend(post_limit);
 
-    let mut cursor = col
-        .aggregate(pipeline)
-        .with_type::<MemberRecordDoc>()
-        .await?;
+    let mut agg = col.aggregate(pipeline);
+    if needs_case_insensitive_collation(sort_key) {
+        agg = agg.collation(case_insensitive_collation());
+    }
+    let mut cursor = agg.with_type::<MemberRecordDoc>().await?;
     let mut docs = Vec::with_capacity(limit.min(200));
     while let Some(doc) = cursor.try_next().await? {
         docs.push(doc);
@@ -1089,16 +1062,11 @@ pub async fn list_records(
             .try_collect()
             .await?;
 
-        let compute_services = sort_key == "services";
         let mut candidates: Vec<(MemberRecordDoc, usize)> = candidate_batches
             .into_iter()
             .flatten()
             .map(|doc| {
-                let svc_cnt = if compute_services {
-                    count_received_services(&doc.services)
-                } else {
-                    0
-                };
+                let svc_cnt = doc.services_count as usize;
                 (doc, svc_cnt)
             })
             .collect();
@@ -1224,6 +1192,8 @@ pub async fn create_record(
     }
 
     let now = Utc::now();
+    let services = normalize_services_with_custom(payload.services, &custom_schemes);
+    let services_count = count_received_services(&services) as u32;
     let doc = MemberRecordDoc {
         id: ObjectId::new(),
         village_id: target_village_id,
@@ -1236,7 +1206,8 @@ pub async fn create_record(
         milk_quantity_liters: (payload.milk_quantity_liters * 100.0).round() / 100.0,
         milch_animals_in_milk: payload.milch_animals_in_milk,
         milch_animals_dry: payload.milch_animals_dry,
-        services: normalize_services_with_custom(payload.services, &custom_schemes),
+        services_count,
+        services,
         source_sheet: payload
             .source_sheet
             .map(|s| s.trim().to_string())
@@ -1296,6 +1267,8 @@ pub async fn update_record(
         )));
     }
 
+    let services = normalize_services_with_custom(payload.services, &custom_schemes);
+    let services_count = count_received_services(&services) as u32;
     let updated = MemberRecordDoc {
         id: existing.id,
         village_id: existing.village_id,
@@ -1308,7 +1281,8 @@ pub async fn update_record(
         milk_quantity_liters: (payload.milk_quantity_liters * 100.0).round() / 100.0,
         milch_animals_in_milk: payload.milch_animals_in_milk,
         milch_animals_dry: payload.milch_animals_dry,
-        services: normalize_services_with_custom(payload.services, &custom_schemes),
+        services_count,
+        services,
         source_sheet: payload
             .source_sheet
             .map(|s| s.trim().to_string())
@@ -2016,6 +1990,8 @@ pub async fn import_commit(
                 continue;
             }
 
+            let services = normalize_services_with_custom(Some(row.services), &custom_schemes);
+            let services_count = count_received_services(&services) as u32;
             let updated_doc = MemberRecordDoc {
                 id: prev.id,
                 village_id: prev.village_id,
@@ -2028,7 +2004,8 @@ pub async fn import_commit(
                 milk_quantity_liters: (row.milk_quantity_liters * 100.0).round() / 100.0,
                 milch_animals_in_milk: row.milch_animals_in_milk,
                 milch_animals_dry: row.milch_animals_dry,
-                services: normalize_services_with_custom(Some(row.services), &custom_schemes),
+                services_count,
+                services,
                 source_sheet: row.sheet_name,
                 remarks: prev.remarks,
                 created_by: prev.created_by,
@@ -2038,6 +2015,8 @@ pub async fn import_commit(
             col.replace_one(doc! { "_id": prev.id }, &updated_doc).await?;
             updated += 1;
         } else {
+            let services = normalize_services_with_custom(Some(row.services), &custom_schemes);
+            let services_count = count_received_services(&services) as u32;
             let new_doc = MemberRecordDoc {
                 id: ObjectId::new(),
                 village_id: target_village.clone(),
@@ -2050,7 +2029,8 @@ pub async fn import_commit(
                 milk_quantity_liters: (row.milk_quantity_liters * 100.0).round() / 100.0,
                 milch_animals_in_milk: row.milch_animals_in_milk,
                 milch_animals_dry: row.milch_animals_dry,
-                services: normalize_services_with_custom(Some(row.services), &custom_schemes),
+                services_count,
+                services,
                 source_sheet: row.sheet_name,
                 remarks: None,
                 created_by: auth.username.clone(),
@@ -2706,5 +2686,56 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
         );
         let json_str = String::from_utf8(json_bytes).unwrap();
         assert!(!json_str.contains("\"received\":false"));
+    }
+
+    #[test]
+    fn tab_multi_service_uses_direct_services_count_filter() {
+        let filter = build_record_filter_doc(
+            &[],
+            None,
+            Some("multi_service"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(filter, doc! { "services_count": { "$gte": 5 } });
+        let json_str = serde_json::to_string(&filter).unwrap();
+        assert!(!json_str.contains("$objectToArray"));
+        assert!(!json_str.contains("$expr"));
+    }
+
+    #[test]
+    fn build_sort_stages_uses_direct_sorts_without_addfields_or_tolower() {
+        for sort_key in [
+            "name",
+            "member_number",
+            "society",
+            "milk",
+            "in_milk",
+            "dry",
+            "services",
+            "updated",
+            "sl_no",
+        ] {
+            for desc in [false, true] {
+                let stages = build_sort_stages(sort_key, desc);
+                assert_eq!(stages.len(), 1, "sort_key={sort_key} should emit a single $sort stage");
+                assert!(stages[0].contains_key("$sort"));
+                let json_str = serde_json::to_string(&stages).unwrap();
+                assert!(!json_str.contains("$addFields"));
+                assert!(!json_str.contains("$toLower"));
+                assert!(!json_str.contains("$objectToArray"));
+            }
+        }
+
+        assert!(needs_case_insensitive_collation("name"));
+        assert!(needs_case_insensitive_collation("member_number"));
+        assert!(needs_case_insensitive_collation("society"));
+        assert!(!needs_case_insensitive_collation("services"));
+        assert!(!needs_case_insensitive_collation("in_milk"));
+        assert!(!needs_case_insensitive_collation("dry"));
+        assert!(!needs_case_insensitive_collation("milk"));
+        assert!(!needs_case_insensitive_collation("sl_no"));
     }
 }
