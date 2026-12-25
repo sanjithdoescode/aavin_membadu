@@ -6,7 +6,6 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use futures_util::TryStreamExt;
 use mongodb::bson::{doc, oid::ObjectId};
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +13,7 @@ use crate::{
     auth::AuthUser,
     error::AppError,
     models::{CustomSchemeDoc, CustomSchemeDto},
+    routes::records::load_custom_schemes,
     schema::{slugify_key, ColumnMeta, SERVICE_COLUMNS},
     AppState,
 };
@@ -56,12 +56,11 @@ pub async fn list_schemes(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<SchemesListResponse>, AppError> {
-    let mut cur = state.db.custom_schemes_collection().find(doc! {}).await?;
-    let mut custom_schemes = Vec::new();
-    while let Some(doc) = cur.try_next().await? {
-        custom_schemes.push(CustomSchemeDto::from(doc));
-    }
-    custom_schemes.sort_by(|a, b| a.code.cmp(&b.code));
+    let custom_schemes = load_custom_schemes(&state)
+        .await?
+        .into_iter()
+        .map(CustomSchemeDto::from)
+        .collect();
     Ok(Json(SchemesListResponse {
         core_services: SERVICE_COLUMNS,
         custom_schemes,
@@ -133,6 +132,7 @@ pub async fn create_scheme(
     };
 
     col.insert_one(&doc).await?;
+    state.cache.invalidate_metadata_and_schema();
     Ok((StatusCode::CREATED, Json(CustomSchemeDto::from(doc))))
 }
 
@@ -170,6 +170,7 @@ pub async fn update_scheme(
     existing.updated_at = Utc::now();
 
     col.replace_one(doc! { "_id": oid }, &existing).await?;
+    state.cache.invalidate_metadata_and_schema();
     Ok(Json(CustomSchemeDto::from(existing)))
 }
 
@@ -189,5 +190,6 @@ pub async fn delete_scheme(
     if res.deleted_count == 0 {
         return Err(AppError::NotFound("Custom scheme not found".to_string()));
     }
+    state.cache.invalidate_metadata_and_schema();
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
 }

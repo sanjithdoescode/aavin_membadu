@@ -1,7 +1,7 @@
 use std::{cell::Cell, future::Future, sync::Arc, time::Instant};
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::State,
     http::{
         header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY},
@@ -12,14 +12,12 @@ use axum::{
 };
 use chrono::Utc;
 use futures_util::TryStreamExt;
-use mongodb::{
-    bson::{doc, Bson, Document},
-    Collection,
-};
+use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::{create_token, extract_client_ip, hash_password_async, verify_password_async, AuthUser},
+    cache::{record_schema_db_queries, CachedSchemaSnapshot},
     error::AppError,
     models::{
         BmcDoc, CustomSchemeDto, DistrictDoc, MilkSocietyDoc, UnionDoc, VillageDoc,
@@ -135,71 +133,14 @@ fn etag_matches(if_none_match: Option<&HeaderValue>, current_etag: &str) -> bool
         .any(|candidate| candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == current_etag)
 }
 
-fn bson_fingerprint_part(val: Option<&Bson>) -> String {
-    match val {
-        Some(Bson::String(s)) => s.clone(),
-        Some(Bson::DateTime(dt)) => dt.timestamp_millis().to_string(),
-        Some(Bson::ObjectId(oid)) => oid.to_hex(),
-        Some(Bson::Int64(v)) => v.to_string(),
-        Some(Bson::Int32(v)) => v.to_string(),
-        _ => String::new(),
-    }
-}
-
-async fn collection_fingerprint(col: Collection<Document>) -> Result<(i64, String, String), AppError> {
-    let pipeline = vec![doc! {
-        "$group": {
-            "_id": Bson::Null,
-            "count": { "$sum": 1 },
-            "max_updated_at": { "$max": "$updated_at" },
-            "max_id": { "$max": "$_id" },
-        }
-    }];
-    let mut cur = col.aggregate(pipeline).await?;
-    if let Some(doc) = cur.try_next().await? {
-        let count = match doc.get("count") {
-            Some(Bson::Int64(v)) => *v,
-            Some(Bson::Int32(v)) => i64::from(*v),
-            _ => 0,
-        };
-        let max_updated_at = bson_fingerprint_part(doc.get("max_updated_at"));
-        let max_id = bson_fingerprint_part(doc.get("max_id"));
-        Ok((count, max_updated_at, max_id))
-    } else {
-        Ok((0, String::new(), String::new()))
-    }
-}
-
-pub async fn get_schema(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+fn build_schema_response(
+    headers: &HeaderMap,
+    snapshot: CachedSchemaSnapshot,
 ) -> Result<Response, AppError> {
-    let db = &state.db.database;
-    let (fp_d, fp_u, fp_b, fp_v, fp_s, fp_c) = tokio::try_join!(
-        collection_fingerprint(db.collection::<Document>("districts")),
-        collection_fingerprint(db.collection::<Document>("unions")),
-        collection_fingerprint(db.collection::<Document>("bmcs")),
-        collection_fingerprint(db.collection::<Document>("villages")),
-        collection_fingerprint(db.collection::<Document>("milk_societies")),
-        collection_fingerprint(db.collection::<Document>("custom_schemes")),
-    )?;
-
-    let fingerprint = format!(
-        "v1|cc:{}|sc:{}|d:{}:{}:{}|u:{}:{}:{}|b:{}:{}:{}|v:{}:{}:{}|s:{}:{}:{}|c:{}:{}:{}",
-        CORE_COLUMNS.len(),
-        SERVICE_COLUMNS.len(),
-        fp_d.0, fp_d.1, fp_d.2,
-        fp_u.0, fp_u.1, fp_u.2,
-        fp_b.0, fp_b.1, fp_b.2,
-        fp_v.0, fp_v.1, fp_v.2,
-        fp_s.0, fp_s.1, fp_s.2,
-        fp_c.0, fp_c.1, fp_c.2,
-    );
-    let etag = format!("\"schema-{:016x}\"", fnv1a_64(fingerprint.as_bytes()));
-    let etag_header = HeaderValue::from_str(&etag)
+    let etag_header = HeaderValue::from_str(&snapshot.etag)
         .map_err(|err| AppError::Internal(format!("Invalid ETag header value: {err}")))?;
 
-    if etag_matches(headers.get(IF_NONE_MATCH), &etag) {
+    if etag_matches(headers.get(IF_NONE_MATCH), &snapshot.etag) {
         return Ok((
             StatusCode::NOT_MODIFIED,
             [
@@ -212,7 +153,29 @@ pub async fn get_schema(
             .into_response());
     }
 
+    Ok((
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (ETAG, etag_header),
+            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (VARY, HeaderValue::from_static("Accept-Encoding")),
+        ],
+        Body::from(snapshot.body),
+    )
+        .into_response())
+}
+
+pub async fn get_schema(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(snapshot) = state.cache.get_schema() {
+        return build_schema_response(&headers, snapshot);
+    }
+
     let _ = SCHEMA_FULL_SCAN_COUNT.try_with(|c| c.set(c.get() + 1));
+    record_schema_db_queries(6);
 
     let load_districts = async {
         let mut districts = Vec::new();
@@ -335,18 +298,14 @@ pub async fn get_schema(
 
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|err| AppError::Internal(format!("Failed to serialize schema response: {err}")))?;
+    let etag = format!("\"schema-{:016x}\"", fnv1a_64(&body_bytes));
+    let snapshot = CachedSchemaSnapshot {
+        etag,
+        body: Bytes::from(body_bytes),
+    };
+    state.cache.set_schema(snapshot.clone());
 
-    Ok((
-        StatusCode::OK,
-        [
-            (CONTENT_TYPE, HeaderValue::from_static("application/json")),
-            (ETAG, etag_header),
-            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-            (VARY, HeaderValue::from_static("Accept-Encoding")),
-        ],
-        Body::from(body_bytes),
-    )
-        .into_response())
+    build_schema_response(&headers, snapshot)
 }
 
 #[derive(Deserialize)]
@@ -503,6 +462,7 @@ pub async fn change_password(
             },
         )
         .await?;
+    state.cache.invalidate_auth_user(&auth.username);
 
     user.password_hash = new_hash;
     user.token_version = new_tv;
