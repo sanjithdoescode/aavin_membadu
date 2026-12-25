@@ -3453,3 +3453,319 @@ async fn sparse_services_api_storage_and_legacy_dense_compatibility() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_import_commit_batched_modes_duplicates_and_society_isolation() {
+    use mongodb::bson::doc;
+    use std::time::Instant;
+
+    with_test_app(5, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // 1. Seed two societies and create a society_user assigned to thm-soc-01
+        let (soc_user_st, _, soc_user_body) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/users",
+            Some(&admin_token),
+            Some(json!({
+                "username": "imp_soc1_user",
+                "password": "ImpSociety@2026",
+                "role": "society_user",
+                "village_id": "thirumanagalam",
+                "society_id": "thm-soc-01"
+            })),
+        )
+        .await;
+        assert_eq!(soc_user_st, StatusCode::CREATED, "{soc_user_body}");
+        let (soc_token, _) = login_as(&ctx.app, "imp_soc1_user", "ImpSociety@2026").await;
+
+        // Create an existing record in thm-soc-01 with remarks so we can verify remarks/created_by/created_at preservation
+        let (c1_st, _, c1_body) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": "thirumanagalam",
+                "society_id": "thm-soc-01",
+                "sl_no": 7001,
+                "member_number": "BATCH-EXIST-01",
+                "member_name": "Original Soc1 Member",
+                "milk_quantity_liters": 25.0,
+                "milch_animals_in_milk": 2,
+                "milch_animals_dry": 0,
+                "remarks": "Keep this remark",
+                "services": { "kcc_loan": { "received": true, "detail": "Initial" } }
+            })),
+        )
+        .await;
+        assert_eq!(c1_st, StatusCode::CREATED, "{c1_body}");
+
+        // Create an existing record in thm-soc-02 (another society in the same village)
+        let (c2_st, _, c2_body) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": "thirumanagalam",
+                "society_id": "thm-soc-02",
+                "sl_no": 7002,
+                "member_number": "BATCH-OTHER-SOC",
+                "member_name": "Other Society Member",
+                "milk_quantity_liters": 30.0,
+                "milch_animals_in_milk": 1,
+                "milch_animals_dry": 1,
+                "remarks": "Untouched other society"
+            })),
+        )
+        .await;
+        assert_eq!(c2_st, StatusCode::CREATED, "{c2_body}");
+
+        let col = ctx.db.records_collection("thirumanagalam");
+        let orig_soc1 = col
+            .find_one(doc! { "member_number": "BATCH-EXIST-01" })
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. Society user commits upsert CSV with:
+        //    - existing same-society row (updated, then duplicated again -> updated twice, persisted once with latest)
+        //    - existing cross-society row (skipped, untouched)
+        //    - new row duplicated in same payload (inserted once + updated once, persisted once with latest)
+        //    - blank / total row (filtered by parser)
+        let soc_csv = "\
+Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC Loan,Cattle Feed\n\
+7010,BATCH-EXIST-01,Updated Once,40.5,3,1,Yes,No\n\
+7011,BATCH-EXIST-01,Updated Twice,45.25,4,0,Yes,50kg\n\
+7012,BATCH-OTHER-SOC,Should Be Skipped,99.0,5,0,Yes,Yes\n\
+7013,BATCH-NEW-DUP,New First,12.0,1,0,No,No\n\
+7014,BATCH-NEW-DUP,New Second,18.75,2,1,Yes,25kg\n\
+,,Total,999,99,99,Yes,Yes\n";
+
+        let (ct, req) = build_multipart_with_fields(
+            &[("mode", "upsert"), ("village_id", "thirumanagalam")],
+            "file",
+            "soc_upsert.csv",
+            soc_csv.as_bytes(),
+        );
+        let (st, _, raw) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records/import/commit",
+            Some(&soc_token),
+            Some(&ct),
+            req,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+        let body: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(body["inserted"], 1);
+        assert_eq!(body["updated"], 3); // 2 updates on BATCH-EXIST-01 + 1 update on duplicate BATCH-NEW-DUP
+        assert_eq!(body["skipped"], 1); // 1 cross-society skip on BATCH-OTHER-SOC
+
+        // Verify persisted documents
+        let updated_soc1 = col
+            .find_one(doc! { "member_number": "BATCH-EXIST-01" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_soc1.id, orig_soc1.id);
+        assert_eq!(updated_soc1.sl_no, 7011);
+        assert_eq!(updated_soc1.member_name, "Updated Twice");
+        assert_eq!(updated_soc1.milk_quantity_liters, 45.25);
+        assert_eq!(updated_soc1.milch_animals_in_milk, 4);
+        assert_eq!(updated_soc1.milch_animals_dry, 0);
+        assert_eq!(updated_soc1.services_count, 2);
+        assert_eq!(updated_soc1.remarks.as_deref(), Some("Keep this remark"));
+        assert_eq!(updated_soc1.created_by, orig_soc1.created_by);
+        assert_eq!(updated_soc1.created_at, orig_soc1.created_at);
+
+        let untouched_other = col
+            .find_one(doc! { "member_number": "BATCH-OTHER-SOC" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(untouched_other.member_name, "Other Society Member");
+        assert_eq!(untouched_other.society_id, "thm-soc-02");
+        assert_eq!(untouched_other.milk_quantity_liters, 30.0);
+
+        let new_dup = col
+            .find_one(doc! { "member_number": "BATCH-NEW-DUP" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_dup.sl_no, 7014);
+        assert_eq!(new_dup.member_name, "New Second");
+        assert_eq!(new_dup.milk_quantity_liters, 18.75);
+        assert_eq!(new_dup.services_count, 2);
+        assert_eq!(new_dup.society_id, "thm-soc-01");
+        assert_eq!(new_dup.created_by, "imp_soc1_user");
+
+        // 3. skip_existing mode with existing key + duplicate new key in same payload
+        let skip_csv = "\
+Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry\n\
+7020,BATCH-EXIST-01,Should Not Overwrite,1.0,1,0\n\
+7021,BATCH-SKIP-NEW,First Wins,22.5,2,0\n\
+7022,BATCH-SKIP-NEW,Second Skipped,88.0,8,0\n";
+
+        let (ct2, req2) = build_multipart_with_fields(
+            &[("mode", "skip_existing"), ("village_id", "thirumanagalam")],
+            "file",
+            "skip_existing.csv",
+            skip_csv.as_bytes(),
+        );
+        let (st2, _, raw2) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records/import/commit",
+            Some(&admin_token),
+            Some(&ct2),
+            req2,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "{}", String::from_utf8_lossy(&raw2));
+        let body2: Value = serde_json::from_slice(&raw2).unwrap();
+        assert_eq!(body2["inserted"], 1);
+        assert_eq!(body2["updated"], 0);
+        assert_eq!(body2["skipped"], 2);
+
+        let skip_new = col
+            .find_one(doc! { "member_number": "BATCH-SKIP-NEW" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(skip_new.member_name, "First Wins");
+        assert_eq!(skip_new.milk_quantity_liters, 22.5);
+
+        let still_exist = col
+            .find_one(doc! { "member_number": "BATCH-EXIST-01" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_exist.member_name, "Updated Twice");
+
+        // 4. 1,000-row mixed payload (500 existing + 500 new) in upsert mode
+        let mut seed_csv = String::from(
+            "Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC Loan\n",
+        );
+        for i in 1..=500 {
+            seed_csv.push_str(&format!(
+                "{},BENCH-M-{i:04},Seed Producer {i},15.5,2,0,Yes\n",
+                8000 + i
+            ));
+        }
+        let (ct_seed, req_seed) = build_multipart_with_fields(
+            &[("mode", "upsert"), ("village_id", "thirumanagalam")],
+            "file",
+            "seed_500.csv",
+            seed_csv.as_bytes(),
+        );
+        let (st_seed, _, raw_seed) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records/import/commit",
+            Some(&admin_token),
+            Some(&ct_seed),
+            req_seed,
+        )
+        .await;
+        assert_eq!(st_seed, StatusCode::OK, "{}", String::from_utf8_lossy(&raw_seed));
+        let seed_body: Value = serde_json::from_slice(&raw_seed).unwrap();
+        assert_eq!(seed_body["inserted"], 500);
+
+        let mut mixed_csv = String::from(
+            "Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC Loan,Cattle Feed\n",
+        );
+        for i in 1..=500 {
+            mixed_csv.push_str(&format!(
+                "{},BENCH-M-{i:04},Updated Producer {i},25.75,3,1,Yes,50kg\n",
+                9000 + i
+            ));
+        }
+        for i in 501..=1000 {
+            mixed_csv.push_str(&format!(
+                "{},BENCH-M-{i:04},New Producer {i},19.25,2,0,No,25kg\n",
+                9000 + i
+            ));
+        }
+
+        let admin_db = ctx.db.client.database("admin");
+        let before_status = admin_db.run_command(doc! { "serverStatus": 1 }).await.unwrap();
+        let before_ops = before_status.get_document("opcounters").unwrap();
+        let before_query = before_ops.get_i64("query").unwrap_or_else(|_| i64::from(before_ops.get_i32("query").unwrap()));
+        let before_insert = before_ops.get_i64("insert").unwrap_or_else(|_| i64::from(before_ops.get_i32("insert").unwrap()));
+        let before_update = before_ops.get_i64("update").unwrap_or_else(|_| i64::from(before_ops.get_i32("update").unwrap()));
+        let before_insert_cmds = before_status
+            .get_document("metrics")
+            .and_then(|m| m.get_document("commands"))
+            .and_then(|c| c.get_document("insert"))
+            .and_then(|i| i.get_i64("total"))
+            .unwrap_or(0);
+
+        let (ct_mix, req_mix) = build_multipart_with_fields(
+            &[("mode", "upsert"), ("village_id", "thirumanagalam")],
+            "file",
+            "mixed_1000.csv",
+            mixed_csv.as_bytes(),
+        );
+        let started = Instant::now();
+        let (st_mix, _, raw_mix) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records/import/commit",
+            Some(&admin_token),
+            Some(&ct_mix),
+            req_mix,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        let after_status = admin_db.run_command(doc! { "serverStatus": 1 }).await.unwrap();
+        let after_ops = after_status.get_document("opcounters").unwrap();
+        let after_query = after_ops.get_i64("query").unwrap_or_else(|_| i64::from(after_ops.get_i32("query").unwrap()));
+        let after_insert = after_ops.get_i64("insert").unwrap_or_else(|_| i64::from(after_ops.get_i32("insert").unwrap()));
+        let after_update = after_ops.get_i64("update").unwrap_or_else(|_| i64::from(after_ops.get_i32("update").unwrap()));
+        let after_insert_cmds = after_status
+            .get_document("metrics")
+            .and_then(|m| m.get_document("commands"))
+            .and_then(|c| c.get_document("insert"))
+            .and_then(|i| i.get_i64("total"))
+            .unwrap_or(0);
+
+        assert_eq!(st_mix, StatusCode::OK, "{}", String::from_utf8_lossy(&raw_mix));
+        let mix_body: Value = serde_json::from_slice(&raw_mix).unwrap();
+        assert_eq!(mix_body["inserted"], 500);
+        assert_eq!(mix_body["updated"], 500);
+        assert_eq!(mix_body["skipped"], 0);
+
+        eprintln!(
+            "import_commit 1000-row (500 new + 500 existing) elapsed={:?} query_ops={} insert_ops={} insert_cmds={} update_ops={}",
+            elapsed,
+            after_query - before_query,
+            after_insert - before_insert,
+            after_insert_cmds - before_insert_cmds,
+            after_update - before_update
+        );
+
+        let sample_updated = col
+            .find_one(doc! { "member_number": "BENCH-M-0250" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sample_updated.member_name, "Updated Producer 250");
+        assert_eq!(sample_updated.milk_quantity_liters, 25.75);
+        assert_eq!(sample_updated.services_count, 2);
+
+        let sample_inserted = col
+            .find_one(doc! { "member_number": "BENCH-M-0750" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sample_inserted.member_name, "New Producer 750");
+        assert_eq!(sample_inserted.milk_quantity_liters, 19.25);
+        assert_eq!(sample_inserted.services_count, 1);
+    })
+    .await;
+}
