@@ -27,7 +27,7 @@ use crate::{
     db::{case_insensitive_collation, Db},
     error::AppError,
     models::{
-        count_received_services, normalize_services_with_custom, BulkDeleteRequest,
+        count_received_services, normalize_services_sparse, BulkDeleteRequest,
         CustomSchemeDoc, ImportCommitResponse, ImportPreviewResponse, ImportRowCandidate,
         MatchedColumnInfo, MemberRecordDoc, MemberRecordDto, MilkSocietyDoc, PaginationMeta,
         ServiceEntry, UpsertMemberRequest,
@@ -1192,7 +1192,7 @@ pub async fn create_record(
     }
 
     let now = Utc::now();
-    let services = normalize_services_with_custom(payload.services, &custom_schemes);
+    let services = normalize_services_sparse(payload.services);
     let services_count = count_received_services(&services) as u32;
     let doc = MemberRecordDoc {
         id: ObjectId::new(),
@@ -1267,7 +1267,7 @@ pub async fn update_record(
         )));
     }
 
-    let services = normalize_services_with_custom(payload.services, &custom_schemes);
+    let services = normalize_services_sparse(payload.services);
     let services_count = count_received_services(&services) as u32;
     let updated = MemberRecordDoc {
         id: existing.id,
@@ -1990,7 +1990,7 @@ pub async fn import_commit(
                 continue;
             }
 
-            let services = normalize_services_with_custom(Some(row.services), &custom_schemes);
+            let services = normalize_services_sparse(Some(row.services));
             let services_count = count_received_services(&services) as u32;
             let updated_doc = MemberRecordDoc {
                 id: prev.id,
@@ -2015,7 +2015,7 @@ pub async fn import_commit(
             col.replace_one(doc! { "_id": prev.id }, &updated_doc).await?;
             updated += 1;
         } else {
-            let services = normalize_services_with_custom(Some(row.services), &custom_schemes);
+            let services = normalize_services_sparse(Some(row.services));
             let services_count = count_received_services(&services) as u32;
             let new_doc = MemberRecordDoc {
                 id: ObjectId::new(),
@@ -2594,15 +2594,18 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
         let serialized = serde_json::to_string(&parsed.rows).unwrap();
         assert!(!serialized.contains("\"received\":false"));
 
-        // Normalizing sparse services before DB write produces all 24 canonical keys + 1 active custom scheme
-        let normalized =
-            normalize_services_with_custom(Some(row0.services.clone()), std::slice::from_ref(&custom_scheme));
-        assert_eq!(normalized.len(), SERVICE_COLUMNS.len() + 1);
+        // Normalizing sparse services before DB write retains only received keys (sparse)
+        let normalized = normalize_services_sparse(Some(row0.services.clone()));
+        assert_eq!(normalized.len(), 2);
+        assert!(normalized.values().all(|e| e.received));
         assert!(normalized["kcc_loan"].received);
         assert_eq!(normalized["kcc_loan"].detail.as_deref(), Some("Yes - Rs 50000"));
         assert!(normalized["custom_calf_nutrition"].received);
-        assert!(!normalized["milk_testing"].received);
+        assert!(!normalized.contains_key("milk_testing"));
         assert_eq!(count_received_services(&normalized), 2);
+        assert!(!serde_json::to_string(&normalized)
+            .unwrap()
+            .contains("\"received\":false"));
     }
 
     #[test]

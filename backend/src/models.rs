@@ -57,6 +57,35 @@ pub struct ServiceEntry {
     pub detail: Option<String>,
 }
 
+/// Normalizes service entries into a sparse map containing only received entries.
+/// Trims `detail`, promotes `received = entry.received || detail.is_some()`, and
+/// retains only received entries across canonical, active custom, and legacy custom keys.
+pub fn normalize_services_sparse(
+    input: Option<BTreeMap<String, ServiceEntry>>,
+) -> BTreeMap<String, ServiceEntry> {
+    let mut map = BTreeMap::new();
+    let src = input.unwrap_or_default();
+
+    for (k, entry) in src {
+        let detail = entry
+            .detail
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        let received = entry.received || detail.is_some();
+        if received {
+            map.insert(
+                k,
+                ServiceEntry {
+                    received: true,
+                    detail,
+                },
+            );
+        }
+    }
+
+    map
+}
+
 /// Ensures every record always contains all 24 canonical service keys (Cols 7–30).
 pub fn normalize_services(
     input: Option<BTreeMap<String, ServiceEntry>>,
@@ -367,10 +396,10 @@ pub struct MemberRecordDto {
 }
 
 impl MemberRecordDto {
-    pub fn from_doc(doc: MemberRecordDoc, custom_schemes: &[CustomSchemeDoc]) -> Self {
+    pub fn from_doc(doc: MemberRecordDoc, _custom_schemes: &[CustomSchemeDoc]) -> Self {
         let _ = DTO_NORMALIZATION_COUNT.try_with(|c| c.set(c.get() + 1));
-        let services = normalize_services_with_custom(Some(doc.services), custom_schemes);
-        let services_count = services.values().filter(|s| s.received).count();
+        let services = normalize_services_sparse(Some(doc.services));
+        let services_count = services.len();
         let total_milch_animals = doc.milch_animals_in_milk + doc.milch_animals_dry;
         Self {
             id: doc.id.to_hex(),
@@ -487,4 +516,141 @@ pub struct ImportCommitResponse {
     pub inserted: usize,
     pub updated: usize,
     pub skipped: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_services_sparse_strips_false_and_promotes_non_empty_detail() {
+        let mut input = BTreeMap::new();
+        // Canonical received with trimmed detail
+        input.insert(
+            "kcc_loan".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: Some("  Rs 50000  ".to_string()),
+            },
+        );
+        // Canonical unreceived with non-empty detail -> promoted to received: true
+        input.insert(
+            "cattle_feed".to_string(),
+            ServiceEntry {
+                received: false,
+                detail: Some("  50kg  ".to_string()),
+            },
+        );
+        // Canonical received with whitespace-only detail -> kept with detail: None
+        input.insert(
+            "milk_testing".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: Some("   ".to_string()),
+            },
+        );
+        // Canonical unreceived with whitespace-only detail -> dropped
+        input.insert(
+            "mineral_mixture".to_string(),
+            ServiceEntry {
+                received: false,
+                detail: Some("   ".to_string()),
+            },
+        );
+        // Canonical unreceived with None -> dropped
+        input.insert(
+            "fodder_seed".to_string(),
+            ServiceEntry {
+                received: false,
+                detail: None,
+            },
+        );
+        // Legacy / custom scheme received -> kept
+        input.insert(
+            "custom_legacy_scheme".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: Some("Issued".to_string()),
+            },
+        );
+        // Custom scheme unreceived -> dropped
+        input.insert(
+            "custom_inactive_scheme".to_string(),
+            ServiceEntry {
+                received: false,
+                detail: None,
+            },
+        );
+
+        let sparse = normalize_services_sparse(Some(input));
+        assert_eq!(sparse.len(), 4);
+        assert!(sparse.values().all(|e| e.received));
+        assert_eq!(sparse["kcc_loan"].detail.as_deref(), Some("Rs 50000"));
+        assert!(sparse["cattle_feed"].received);
+        assert_eq!(sparse["cattle_feed"].detail.as_deref(), Some("50kg"));
+        assert!(sparse["milk_testing"].received);
+        assert_eq!(sparse["milk_testing"].detail, None);
+        assert_eq!(
+            sparse["custom_legacy_scheme"].detail.as_deref(),
+            Some("Issued")
+        );
+        assert!(!sparse.contains_key("mineral_mixture"));
+        assert!(!sparse.contains_key("fodder_seed"));
+        assert!(!sparse.contains_key("custom_inactive_scheme"));
+
+        let json = serde_json::to_string(&sparse).unwrap();
+        assert!(!json.contains("\"received\":false"));
+    }
+
+    #[test]
+    fn member_record_dto_from_doc_emits_sparse_services_from_legacy_dense_doc() {
+        let now = Utc::now();
+        let mut dense_input = BTreeMap::new();
+        dense_input.insert(
+            "kcc_loan".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: Some("Rs 25000".to_string()),
+            },
+        );
+        dense_input.insert(
+            "cattle_feed".to_string(),
+            ServiceEntry {
+                received: false,
+                detail: Some("  10kg ".to_string()),
+            },
+        );
+        let dense_services = normalize_services(Some(dense_input));
+        assert_eq!(dense_services.len(), SERVICE_COLUMNS.len());
+
+        let doc = MemberRecordDoc {
+            id: ObjectId::new(),
+            village_id: "thirumanagalam".to_string(),
+            society_id: "soc-1".to_string(),
+            society_name: "Society 1".to_string(),
+            society_code: "SC-1".to_string(),
+            sl_no: 1,
+            member_number: "THM-0001".to_string(),
+            member_name: "Test Member".to_string(),
+            milk_quantity_liters: 12.5,
+            milch_animals_in_milk: 2,
+            milch_animals_dry: 1,
+            services_count: 2,
+            services: dense_services,
+            source_sheet: "Sheet1".to_string(),
+            remarks: None,
+            created_by: "admin".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let dto = MemberRecordDto::from_doc(doc, &[]);
+        assert_eq!(dto.services.len(), 2);
+        assert_eq!(dto.services_count, 2);
+        assert!(dto.services.values().all(|e| e.received));
+        assert_eq!(dto.services["kcc_loan"].detail.as_deref(), Some("Rs 25000"));
+        assert_eq!(dto.services["cattle_feed"].detail.as_deref(), Some("10kg"));
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(!json.contains("\"received\":false"));
+    }
 }

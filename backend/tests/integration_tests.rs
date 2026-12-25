@@ -838,7 +838,7 @@ async fn test_excel_import_and_csv_xlsx_pdf_exports() {
         let commit_body: Value = serde_json::from_slice(&commit_raw_res).unwrap();
         assert_eq!(commit_body["inserted"], 2);
 
-        // Verify persisted MongoDB document has all 24 canonical + 2 seeded custom scheme service keys normalized
+        // Verify persisted MongoDB document stores only received service keys (sparse)
         let persisted_doc = ctx
             .db
             .records_collection("thirumanagalam")
@@ -846,14 +846,15 @@ async fn test_excel_import_and_csv_xlsx_pdf_exports() {
             .await
             .unwrap()
             .expect("THM-IMP-801 persisted in MongoDB");
-        assert_eq!(persisted_doc.services.len(), 26);
+        assert_eq!(persisted_doc.services.len(), 2);
+        assert!(persisted_doc.services.values().all(|e| e.received));
         assert!(persisted_doc.services["kcc_loan"].received);
         assert_eq!(
             persisted_doc.services["kcc_loan"].detail.as_deref(),
             Some("Yes - Rs 50000")
         );
         assert!(persisted_doc.services["custom_calf_nutrition"].received);
-        assert!(!persisted_doc.services["milk_testing"].received);
+        assert!(!persisted_doc.services.contains_key("milk_testing"));
         assert_eq!(
             aavin_membadu_backend::models::count_received_services(&persisted_doc.services),
             2
@@ -3222,6 +3223,233 @@ async fn test_explain_execution_stats_uses_ixscan_for_filters_sorts_and_top_prod
                 "unexpected in-memory SORT for {label}, got stages={stages:?}"
             );
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sparse_services_api_storage_and_legacy_dense_compatibility() {
+    use std::collections::BTreeMap;
+
+    use aavin_membadu_backend::models::{
+        normalize_services, MemberRecordDoc, ServiceEntry,
+    };
+    use chrono::Utc;
+    use mongodb::bson::{doc, oid::ObjectId};
+
+    with_test_app(20, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // 1. Seeded documents in MongoDB must store only received service entries (sparse)
+        let seeded_doc = ctx
+            .db
+            .records_collection("thirumanagalam")
+            .find_one(doc! {})
+            .await
+            .unwrap()
+            .expect("seeded record exists");
+        assert!(
+            seeded_doc.services.values().all(|e| e.received),
+            "seeded MongoDB document must not store received: false entries"
+        );
+        assert!(
+            seeded_doc.services.len() < aavin_membadu_backend::schema::SERVICE_COLUMNS.len(),
+            "seeded MongoDB document must be sparse, got {} keys",
+            seeded_doc.services.len()
+        );
+
+        // 2. GET /api/records must never emit "received":false
+        let (list_st, _, list_raw) = send_raw(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&limit=50",
+            Some(&admin_token),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(list_st, StatusCode::OK);
+        let list_text = String::from_utf8(list_raw).unwrap();
+        assert!(
+            !list_text.contains("\"received\":false"),
+            "GET /api/records must not emit received:false"
+        );
+
+        // 3. POST /api/records normalizes detail-only entry to received:true and stores sparse doc
+        let create_payload = json!({
+            "village_id": "thirumanagalam",
+            "sl_no": 901,
+            "member_number": "THM-SPARSE-901",
+            "member_name": "Sparse Producer",
+            "milk_quantity_liters": 14.5,
+            "milch_animals_in_milk": 2,
+            "milch_animals_dry": 1,
+            "services": {
+                "kcc_loan": { "received": false, "detail": "  Rs 15000  " },
+                "cattle_feed": { "received": true, "detail": "   " },
+                "milk_testing": { "received": false, "detail": "   " },
+                "fodder_seed": { "received": false }
+            }
+        });
+        let (create_st, _, create_raw) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some("application/json"),
+            serde_json::to_vec(&create_payload).unwrap(),
+        )
+        .await;
+        assert_eq!(create_st, StatusCode::CREATED);
+        let create_text = String::from_utf8(create_raw).unwrap();
+        assert!(
+            !create_text.contains("\"received\":false"),
+            "POST /api/records must not emit received:false"
+        );
+        let created: Value = serde_json::from_str(&create_text).unwrap();
+        let created_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["services_count"], 2);
+        let created_svcs = created["services"].as_object().unwrap();
+        assert_eq!(created_svcs.len(), 2);
+        assert_eq!(created_svcs["kcc_loan"]["received"], true);
+        assert_eq!(created_svcs["kcc_loan"]["detail"], "Rs 15000");
+        assert_eq!(created_svcs["cattle_feed"]["received"], true);
+        assert!(created_svcs["cattle_feed"].get("detail").is_none());
+        assert!(!created_svcs.contains_key("milk_testing"));
+        assert!(!created_svcs.contains_key("fodder_seed"));
+
+        // Verify persisted MongoDB document is sparse
+        let stored = ctx
+            .db
+            .records_collection("thirumanagalam")
+            .find_one(doc! { "member_number": "THM-SPARSE-901" })
+            .await
+            .unwrap()
+            .expect("created record persisted");
+        assert_eq!(stored.services.len(), 2);
+        assert!(stored.services.values().all(|e| e.received));
+        assert_eq!(stored.services_count, 2);
+
+        // 4. PUT /api/records/{id} updates sparsely and never emits "received":false
+        let update_payload = json!({
+            "village_id": "thirumanagalam",
+            "sl_no": 901,
+            "member_number": "THM-SPARSE-901",
+            "member_name": "Sparse Producer Updated",
+            "milk_quantity_liters": 16.0,
+            "milch_animals_in_milk": 3,
+            "milch_animals_dry": 0,
+            "services": {
+                "kcc_loan": { "received": false },
+                "mineral_mixture": { "received": false, "detail": " 2kg " }
+            }
+        });
+        let (put_st, _, put_raw) = send_raw(
+            &ctx.app,
+            Method::PUT,
+            &format!("/api/records/{created_id}"),
+            Some(&admin_token),
+            Some("application/json"),
+            serde_json::to_vec(&update_payload).unwrap(),
+        )
+        .await;
+        assert_eq!(put_st, StatusCode::OK);
+        let put_text = String::from_utf8(put_raw).unwrap();
+        assert!(!put_text.contains("\"received\":false"));
+        let updated: Value = serde_json::from_str(&put_text).unwrap();
+        assert_eq!(updated["services_count"], 1);
+        assert_eq!(updated["services"].as_object().unwrap().len(), 1);
+        assert_eq!(updated["services"]["mineral_mixture"]["detail"], "2kg");
+
+        let stored_updated = ctx
+            .db
+            .records_collection("thirumanagalam")
+            .find_one(doc! { "member_number": "THM-SPARSE-901" })
+            .await
+            .unwrap()
+            .expect("updated record persisted");
+        assert_eq!(stored_updated.services.len(), 1);
+        assert!(stored_updated.services.contains_key("mineral_mixture"));
+
+        // 5. Legacy dense MongoDB document reads cleanly as sparse via GET /api/records/{id} and filters/exports
+        let now = Utc::now();
+        let mut dense_seed = BTreeMap::new();
+        dense_seed.insert(
+            "kcc_loan".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: Some("Legacy Rs 30000".to_string()),
+            },
+        );
+        dense_seed.insert(
+            "cattle_feed".to_string(),
+            ServiceEntry {
+                received: false,
+                detail: Some("  Legacy 25kg  ".to_string()),
+            },
+        );
+        let dense_map = normalize_services(Some(dense_seed));
+        assert_eq!(dense_map.len(), aavin_membadu_backend::schema::SERVICE_COLUMNS.len());
+
+        let legacy_oid = ObjectId::new();
+        let legacy_doc = MemberRecordDoc {
+            id: legacy_oid,
+            village_id: "thirumanagalam".to_string(),
+            society_id: seeded_doc.society_id.clone(),
+            society_name: seeded_doc.society_name.clone(),
+            society_code: seeded_doc.society_code.clone(),
+            sl_no: 902,
+            member_number: "THM-LEGACY-902".to_string(),
+            member_name: "Legacy Dense Producer".to_string(),
+            milk_quantity_liters: 20.0,
+            milch_animals_in_milk: 2,
+            milch_animals_dry: 1,
+            services_count: 2,
+            services: dense_map,
+            source_sheet: "Legacy".to_string(),
+            remarks: None,
+            created_by: "admin".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        ctx.db
+            .records_collection("thirumanagalam")
+            .insert_one(&legacy_doc)
+            .await
+            .unwrap();
+
+        let (get_st, _, get_raw) = send_raw(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{}?village_id=thirumanagalam", legacy_oid.to_hex()),
+            Some(&admin_token),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(get_st, StatusCode::OK);
+        let get_text = String::from_utf8(get_raw).unwrap();
+        assert!(!get_text.contains("\"received\":false"));
+        let legacy_dto: Value = serde_json::from_str(&get_text).unwrap();
+        assert_eq!(legacy_dto["services_count"], 2);
+        assert_eq!(legacy_dto["services"].as_object().unwrap().len(), 2);
+        assert_eq!(legacy_dto["services"]["kcc_loan"]["detail"], "Legacy Rs 30000");
+        assert_eq!(legacy_dto["services"]["cattle_feed"]["detail"], "Legacy 25kg");
+
+        // Service filter matches legacy dense document and returns sparse output
+        let (flt_st, _, flt_body) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&service=kcc_loan&search=THM-LEGACY-902",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(flt_st, StatusCode::OK);
+        let flt_records = flt_body["records"].as_array().unwrap();
+        assert_eq!(flt_records.len(), 1);
+        assert_eq!(flt_records[0]["member_number"], "THM-LEGACY-902");
+        assert_eq!(flt_records[0]["services"].as_object().unwrap().len(), 2);
     })
     .await;
 }
