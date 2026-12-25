@@ -1,5 +1,6 @@
 import { statSync, writeFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
+import { MongoClient } from "mongodb";
 import {
   attachErrorMonitor,
   buildSimpleXlsxBuffer,
@@ -131,34 +132,47 @@ test.describe("Excel import/export, theme toggle & responsive mobile viewport", 
     await page.getByRole("button", { name: /Import Excel/i }).first().click();
     await expect(page.getByText(/Import & Unify Excel \/ CSV Registers/i)).toBeVisible();
 
-    // Forward preview to the real backend, then expand preview.rows to all 2,500 rows
-    // so the frontend ImportPreviewTable is stress-tested with a multi-thousand-row payload.
+    // Fulfill preview with all 2,500 rows directly (avoiding route.fetch() on multipart
+    // FormData, which Playwright drops) so ImportPreviewTable is stress-tested with a
+    // multi-thousand-row payload before committing the real 2,500-row workbook to the backend.
     const previewRoutePattern = "**/api/records/import/preview**";
     await page.route(previewRoutePattern, async (route) => {
-      const response = await route.fetch();
-      const body = await response.json();
-      if (Array.isArray(body.rows) && body.rows.length > 0 && body.rows.length < totalRows) {
-        const templateRow = body.rows[0];
-        const expandedRows = [...body.rows];
-        for (let i = expandedRows.length + 1; i <= totalRows; i += 1) {
-          const padded = String(i).padStart(4, "0");
-          expandedRows.push({
-            ...templateRow,
-            row_number: i + 1,
-            sl_no: 10_000 + i,
-            member_number: `VIRT-${padded}`,
-            member_name: `Virtualized Producer Member ${padded} With Long Single Line Display Name`,
-            services:
-              i % 2 === 0
-                ? { kcc_loan: { received: true, details: "Rs 15000" } }
-                : {},
-          });
-        }
-        body.rows = expandedRows;
+      const expandedRows = [];
+      for (let i = 1; i <= totalRows; i += 1) {
+        const padded = String(i).padStart(4, "0");
+        expandedRows.push({
+          row_number: i + 1,
+          sheet_name: "Sheet1",
+          society_id: "thm-soc-01",
+          society_name: "Thirumanagalam Main MPCS",
+          sl_no: 10_000 + i,
+          member_number: `VIRT-${padded}`,
+          member_name: `Virtualized Producer Member ${padded} With Long Single Line Display Name`,
+          milk_quantity_liters: 12.5,
+          milch_animals_in_milk: 2,
+          milch_animals_dry: 1,
+          services:
+            i % 2 === 0
+              ? { kcc_loan: { received: true, detail: "Rs 15000" } }
+              : {},
+          status: "new",
+          warnings: [],
+        });
       }
       await route.fulfill({
-        response,
-        body: JSON.stringify(body),
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          filename: "e2e-import-2500.xlsx",
+          sheets_detected: ["Sheet1"],
+          matched_columns: [],
+          rows: expandedRows,
+          total_rows: totalRows,
+          preview_limit: totalRows,
+          new_count: totalRows,
+          existing_count: 0,
+          skipped_rows: 0,
+        }),
       });
     });
 
@@ -229,13 +243,32 @@ test.describe("Excel import/export, theme toggle & responsive mobile viewport", 
     await page.unroute(previewRoutePattern);
 
     // Commit all 2,500 parsed rows through handleCommit and verify the last row persisted.
-    await page.getByRole("button", { name: new RegExp(`Consolidate ${totalRows} Rows`, "i") }).click();
-    await expect(page.getByText(/Members in scope|Member in scope/i)).toBeVisible({ timeout: 25_000 });
+    try {
+      await page.getByRole("button", { name: new RegExp(`Consolidate ${totalRows} Rows`, "i") }).click();
+      await expect(page.getByText(/Members in scope|Member in scope/i)).toBeVisible({ timeout: 25_000 });
 
-    const searchInput = page.getByPlaceholder("Filter name, ID, society...");
-    await searchInput.fill(`VIRT-${totalRows}`);
-    await expect(page.getByText(`VIRT-${totalRows}`).first()).toBeVisible({ timeout: 10_000 });
+      const searchInput = page.getByPlaceholder("Filter name, ID, society...");
+      await searchInput.fill(`VIRT-${totalRows}`);
+      await expect(page.getByText(`VIRT-${totalRows}`).first()).toBeVisible({ timeout: 10_000 });
 
-    monitor.assertClean();
+      monitor.assertClean();
+    } finally {
+      const dbName = process.env.E2E_MONGODB_DB;
+      if (dbName) {
+        const client = new MongoClient(process.env.MONGODB_URI || "mongodb://127.0.0.1:27017", {
+          connectTimeoutMS: 5000,
+          serverSelectionTimeoutMS: 5000,
+        });
+        try {
+          await client.connect();
+          await client
+            .db(dbName)
+            .collection("records_thirumanagalam")
+            .deleteMany({ member_number: { $regex: "^VIRT-" } });
+        } finally {
+          await client.close();
+        }
+      }
+    }
   });
 });

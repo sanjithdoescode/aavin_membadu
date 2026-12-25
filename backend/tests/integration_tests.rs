@@ -838,7 +838,7 @@ async fn test_excel_import_and_csv_xlsx_pdf_exports() {
         let commit_body: Value = serde_json::from_slice(&commit_raw_res).unwrap();
         assert_eq!(commit_body["inserted"], 2);
 
-        // Verify persisted MongoDB document has all 24 canonical + custom scheme service keys normalized
+        // Verify persisted MongoDB document has all 24 canonical + 2 seeded custom scheme service keys normalized
         let persisted_doc = ctx
             .db
             .records_collection("thirumanagalam")
@@ -846,7 +846,7 @@ async fn test_excel_import_and_csv_xlsx_pdf_exports() {
             .await
             .unwrap()
             .expect("THM-IMP-801 persisted in MongoDB");
-        assert_eq!(persisted_doc.services.len(), 25);
+        assert_eq!(persisted_doc.services.len(), 26);
         assert!(persisted_doc.services["kcc_loan"].received);
         assert_eq!(
             persisted_doc.services["kcc_loan"].detail.as_deref(),
