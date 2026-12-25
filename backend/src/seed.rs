@@ -8,7 +8,7 @@ use crate::{
     db::Db,
     error::AppError,
     models::{
-        count_received_services, normalize_services, BmcDoc, CustomSchemeDoc, DistrictDoc,
+        count_received_services, normalize_services_sparse, BmcDoc, CustomSchemeDoc, DistrictDoc,
         MemberRecordDoc, MilkSocietyDoc, ServiceEntry, UnionDoc, VillageDoc, VillageUserDoc,
     },
     schema::{
@@ -1196,7 +1196,7 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
                     }
                     let sl = (idx + 1) as i64;
                     let ts = now - Duration::days((15 - idx) as i64);
-                    let services = normalize_services(Some(svc_map));
+                    let services = normalize_services_sparse(Some(svc_map));
                     let services_count = count_received_services(&services) as u32;
                     MemberRecordDoc {
                         id: ObjectId::new(),
