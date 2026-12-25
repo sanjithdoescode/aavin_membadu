@@ -463,6 +463,8 @@ pub struct ImportPreviewResponse {
     pub sheets_detected: Vec<String>,
     pub matched_columns: Vec<MatchedColumnInfo>,
     pub rows: Vec<ImportRowCandidate>,
+    pub total_rows: usize,
+    pub preview_limit: usize,
     pub new_count: usize,
     pub existing_count: usize,
     pub skipped_rows: usize,
@@ -476,16 +478,6 @@ pub struct MatchedColumnInfo {
     pub mapped_key: String,
     pub mapped_label: String,
     pub column_no: u8,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ImportCommitRequest {
-    pub mode: String, // "upsert" | "skip_existing"
-    #[serde(default)]
-    pub village_id: Option<String>,
-    #[serde(default)]
-    pub default_society_id: Option<String>,
-    pub rows: Vec<ImportRowCandidate>,
 }
 
 #[derive(Debug, Serialize)]

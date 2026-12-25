@@ -60,9 +60,18 @@ export function ExcelImportView({
   const [committing, setCommitting] = useState(false);
   const [mode, setMode] = useState<"upsert" | "skip_existing">("upsert");
   const [preview, setPreview] = useState<ImportPreviewResponse | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const totalServiceSlots = 24 + customSchemes.filter((c) => c.active).length;
+
+  const clearPreview = () => {
+    setPreview(null);
+    setSelectedFile(null);
+    if (inputRef.current) {
+      inputRef.current.value = "";
+    }
+  };
 
   const handleFile = async (file: File) => {
     setError(null);
@@ -71,7 +80,10 @@ export function ExcelImportView({
       const resolvedSoc = societyId || villageSocieties[0]?.society_id;
       const result = await previewSpreadsheetImport(file, villageId, resolvedSoc);
       setPreview(result);
+      setSelectedFile(file);
     } catch (err) {
+      setPreview(null);
+      setSelectedFile(null);
       setError(err instanceof Error ? err.message : "Failed to parse spreadsheet");
     } finally {
       setParsing(false);
@@ -79,13 +91,13 @@ export function ExcelImportView({
   };
 
   const handleCommit = async () => {
-    if (!preview || preview.rows.length === 0) return;
+    if (!preview || !selectedFile || preview.total_rows === 0) return;
     setError(null);
     setCommitting(true);
     try {
       const resolvedSoc = societyId || villageSocieties[0]?.society_id;
-      const res = await commitSpreadsheetImport(mode, preview.rows, villageId, resolvedSoc);
-      setPreview(null);
+      const res = await commitSpreadsheetImport(selectedFile, mode, villageId, resolvedSoc);
+      clearPreview();
       onImported(
         `Consolidated ${res.inserted} new and ${res.updated} updated records (${res.skipped} skipped) into ${villageId}`,
       );
@@ -144,7 +156,7 @@ export function ExcelImportView({
                 setVillageId(vid);
                 const first = milkSocieties.find((s) => s.village_id === vid);
                 setSocietyId(first?.society_id ?? "");
-                setPreview(null);
+                clearPreview();
               }}
               className="h-9 rounded-md bg-(--obsidian-dashboard-shell-control) px-2.5 text-xs shadow-(--obsidian-dashboard-shell-control-shadow) outline-none"
             >
@@ -165,7 +177,7 @@ export function ExcelImportView({
             disabled={isSocietyUser}
             onChange={(e) => {
               setSocietyId(e.target.value);
-              setPreview(null);
+              clearPreview();
             }}
             className="h-9 rounded-md bg-(--obsidian-dashboard-shell-control) px-2.5 text-xs shadow-(--obsidian-dashboard-shell-control-shadow) outline-none"
           >
@@ -294,19 +306,29 @@ export function ExcelImportView({
               </button>
             </div>
             <div className="flex items-center gap-2">
-              <DashboardButton variant="secondary" size="sm" onClick={() => setPreview(null)}>
+              <DashboardButton variant="secondary" size="sm" onClick={clearPreview}>
                 Discard Preview
               </DashboardButton>
-              <DashboardButton variant="primary" size="sm" disabled={committing || preview.rows.length === 0} onClick={handleCommit}>
+              <DashboardButton
+                variant="primary"
+                size="sm"
+                disabled={committing || !selectedFile || preview.total_rows === 0}
+                onClick={handleCommit}
+              >
                 <CheckCircle2 aria-hidden />
-                {committing ? "Importing to MongoDB..." : `Consolidate ${preview.rows.length} Rows`}
+                {committing ? "Importing to MongoDB..." : `Consolidate ${preview.total_rows} Rows`}
               </DashboardButton>
             </div>
           </div>
 
           <div className="overflow-hidden rounded-xl border border-(--obsidian-dashboard-shell-border)">
-            <div className="border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-2.5 text-xs font-medium">
-              Preview ({preview.rows.length} parsed rows)
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-(--obsidian-dashboard-shell-border) bg-(--obsidian-dashboard-shell-muted)/40 px-4 py-2.5 text-xs font-medium">
+              <span>Preview ({preview.total_rows} parsed rows)</span>
+              {preview.total_rows > preview.preview_limit && (
+                <span className="font-normal text-(--obsidian-dashboard-shell-text-subtle)">
+                  Showing first {preview.preview_limit} of {preview.total_rows} parsed rows
+                </span>
+              )}
             </div>
             <div className="obsidian-dashboard-shell-scroll max-h-96 overflow-auto">
               <table className="w-full border-collapse text-left text-xs">
