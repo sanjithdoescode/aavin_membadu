@@ -3769,3 +3769,384 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry\n\
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_multi_village_two_phase_sort_parity_all_keys_and_directions() {
+    use aavin_membadu_backend::models::{MemberRecordDoc, ServiceEntry};
+    use aavin_membadu_backend::routes::records::with_multi_village_sort_metrics;
+    use chrono::{Duration, Utc};
+    use mongodb::bson::{doc, oid::ObjectId};
+    use std::collections::BTreeMap;
+
+    with_test_app(5, |ctx| async move {
+        let admin_pass = admin_seed_password();
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_pass).await;
+
+        let villages = [
+            "thirumanagalam",
+            "melur",
+            "usilampatti",
+            "chelampatti",
+            "vadipati",
+        ];
+        // Clear seeded records so we have a clean, known multi-village dataset.
+        for vid in villages {
+            ctx.db
+                .records_collection(vid)
+                .delete_many(doc! {})
+                .await
+                .unwrap();
+        }
+
+        let base_time = Utc::now() - Duration::hours(24);
+        // Create 12 records across 5 villages with deliberate mixed-case names/member_numbers/societies,
+        // tied society names across villages with distinct sl_no, varied floats, ints, services, timestamps.
+        struct SeedRow {
+            village: &'static str,
+            society_id: &'static str,
+            society_name: &'static str,
+            sl_no: i64,
+            member_number: &'static str,
+            member_name: &'static str,
+            milk: f64,
+            in_milk: u32,
+            dry: u32,
+            services_count: u32,
+            updated_offset_secs: i64,
+        }
+
+        let seeds = [
+            SeedRow { village: "thirumanagalam", society_id: "thm-soc-01", society_name: "beta Society", sl_no: 5, member_number: "m-010", member_name: "charlie", milk: 15.5, in_milk: 2, dry: 1, services_count: 3, updated_offset_secs: 10 },
+            SeedRow { village: "thirumanagalam", society_id: "thm-soc-02", society_name: "Alpha Society", sl_no: 8, member_number: "M-002", member_name: "Anitha", milk: 42.0, in_milk: 5, dry: 0, services_count: 1, updated_offset_secs: 50 },
+            SeedRow { village: "thirumanagalam", society_id: "thm-soc-01", society_name: "Gamma Society", sl_no: 2, member_number: "m-005", member_name: "dinesh", milk: 8.25, in_milk: 1, dry: 3, services_count: 6, updated_offset_secs: 90 },
+            SeedRow { village: "melur", society_id: "mlr-soc-01", society_name: "alpha society", sl_no: 3, member_number: "M-001", member_name: "bala", milk: 31.75, in_milk: 4, dry: 2, services_count: 4, updated_offset_secs: 20 },
+            SeedRow { village: "melur", society_id: "mlr-soc-02", society_name: "BETA SOCIETY", sl_no: 1, member_number: "m-009", member_name: "Eswari", milk: 12.0, in_milk: 0, dry: 4, services_count: 0, updated_offset_secs: 70 },
+            SeedRow { village: "melur", society_id: "mlr-soc-01", society_name: "Delta Society", sl_no: 9, member_number: "M-012", member_name: "farooq", milk: 55.5, in_milk: 6, dry: 1, services_count: 7, updated_offset_secs: 30 },
+            SeedRow { village: "usilampatti", society_id: "usl-soc-01", society_name: "Alpha Society", sl_no: 6, member_number: "m-003", member_name: "Ganesan", milk: 22.0, in_milk: 3, dry: 0, services_count: 2, updated_offset_secs: 110 },
+            SeedRow { village: "usilampatti", society_id: "usl-soc-02", society_name: "gamma society", sl_no: 4, member_number: "M-008", member_name: "harini", milk: 18.25, in_milk: 2, dry: 5, services_count: 5, updated_offset_secs: 40 },
+            SeedRow { village: "chelampatti", society_id: "chl-soc-01", society_name: "Beta Society", sl_no: 7, member_number: "m-004", member_name: "Indira", milk: 27.5, in_milk: 3, dry: 2, services_count: 8, updated_offset_secs: 80 },
+            SeedRow { village: "chelampatti", society_id: "chl-soc-02", society_name: "Epsilon Society", sl_no: 10, member_number: "M-007", member_name: "jagan", milk: 5.0, in_milk: 1, dry: 6, services_count: 2, updated_offset_secs: 60 },
+            SeedRow { village: "vadipati", society_id: "vdp-soc-01", society_name: "alpha Society", sl_no: 12, member_number: "m-006", member_name: "Kavitha", milk: 36.0, in_milk: 4, dry: 1, services_count: 3, updated_offset_secs: 100 },
+            SeedRow { village: "vadipati", society_id: "vdp-soc-02", society_name: "Delta Society", sl_no: 11, member_number: "M-011", member_name: "lakshmi", milk: 19.75, in_milk: 2, dry: 3, services_count: 5, updated_offset_secs: 120 },
+        ];
+
+        let mut all_docs: Vec<MemberRecordDoc> = Vec::with_capacity(seeds.len());
+        let service_keys = [
+            "kcc_loan",
+            "cattle_feed",
+            "milk_testing",
+            "ai_service",
+            "mineral_mixture",
+            "fodder_seeds",
+            "insurance",
+            "veterinary_care",
+        ];
+
+        for row in &seeds {
+            let mut services = BTreeMap::new();
+            for key in service_keys.iter().take(row.services_count as usize) {
+                services.insert(
+                    (*key).to_string(),
+                    ServiceEntry {
+                        received: true,
+                        detail: Some(format!("detail-{key}")),
+                    },
+                );
+            }
+            let ts = base_time + Duration::seconds(row.updated_offset_secs);
+            let doc = MemberRecordDoc {
+                id: ObjectId::new(),
+                village_id: row.village.to_string(),
+                society_id: row.society_id.to_string(),
+                society_name: row.society_name.to_string(),
+                society_code: row.society_id.to_uppercase(),
+                sl_no: row.sl_no,
+                member_number: row.member_number.to_string(),
+                member_name: row.member_name.to_string(),
+                milk_quantity_liters: row.milk,
+                milch_animals_in_milk: row.in_milk,
+                milch_animals_dry: row.dry,
+                services_count: row.services_count,
+                services,
+                source_sheet: "Sheet1".to_string(),
+                remarks: Some(format!("Remark for {}", row.member_number)),
+                created_by: "admin".to_string(),
+                created_at: ts,
+                updated_at: ts,
+            };
+            ctx.db
+                .records_collection(row.village)
+                .insert_one(&doc)
+                .await
+                .unwrap();
+            all_docs.push(doc);
+        }
+
+        let sort_keys = [
+            "name",
+            "member_number",
+            "society",
+            "milk",
+            "in_milk",
+            "dry",
+            "services",
+            "updated",
+        ];
+
+        for sort_key in sort_keys {
+            for desc in [false, true] {
+                let order_str = if desc { "desc" } else { "asc" };
+
+                // Compute expected global ordering using the reference rules.
+                let mut expected = all_docs.clone();
+                // Deterministic village order matches list_records (`ordered_villages.sort()`)
+                expected.sort_by(|a, b| a.village_id.cmp(&b.village_id));
+                expected.sort_by(|a, b| {
+                    let ord = match sort_key {
+                        "name" => a.member_name.to_lowercase().cmp(&b.member_name.to_lowercase()),
+                        "member_number" => a.member_number.to_lowercase().cmp(&b.member_number.to_lowercase()),
+                        "society" => a
+                            .society_name
+                            .to_lowercase()
+                            .cmp(&b.society_name.to_lowercase())
+                            .then(a.sl_no.cmp(&b.sl_no)),
+                        "milk" => a
+                            .milk_quantity_liters
+                            .partial_cmp(&b.milk_quantity_liters)
+                            .unwrap_or(std::cmp::Ordering::Equal),
+                        "in_milk" => a.milch_animals_in_milk.cmp(&b.milch_animals_in_milk),
+                        "dry" => a.milch_animals_dry.cmp(&b.milch_animals_dry),
+                        "services" => a.services_count.cmp(&b.services_count),
+                        "updated" => a.updated_at.cmp(&b.updated_at),
+                        _ => unreachable!(),
+                    };
+                    if desc { ord.reverse() } else { ord }
+                });
+
+                // Paginate across all 3 pages of size 4 and verify exact parity + hydration cap.
+                let mut collected_ids: Vec<String> = Vec::new();
+                for page in 1..=3 {
+                    let uri = format!(
+                        "/api/records?sort={sort_key}&order={order_str}&page={page}&limit=4&include_summary=true"
+                    );
+                    let ((status, _, body), metrics) = with_multi_village_sort_metrics(|| {
+                        send_json(&ctx.app, Method::GET, &uri, Some(&admin_token), None)
+                    })
+                    .await;
+                    assert_eq!(status, StatusCode::OK, "failed for {uri}: {body}");
+                    assert_eq!(body["pagination"]["page"], page);
+                    assert_eq!(body["pagination"]["limit"], 4);
+                    assert_eq!(body["pagination"]["total_items"], 12);
+                    assert_eq!(body["pagination"]["total_pages"], 3);
+                    assert_eq!(body["summary"]["total_records"], 12);
+                    assert!(
+                        metrics.full_docs_hydrated <= 4,
+                        "expected <= 4 hydrated docs for {uri}, got {}",
+                        metrics.full_docs_hydrated
+                    );
+
+                    for rec in body["records"].as_array().unwrap() {
+                        collected_ids.push(rec["id"].as_str().unwrap().to_string());
+                    }
+                }
+
+                // Compare key values in order (handles any equal-key tie across villages).
+                assert_eq!(collected_ids.len(), expected.len());
+                let by_id: std::collections::HashMap<String, &MemberRecordDoc> = all_docs
+                    .iter()
+                    .map(|d| (d.id.to_hex(), d))
+                    .collect();
+
+                for (idx, (actual_id, exp_doc)) in
+                    collected_ids.iter().zip(expected.iter()).enumerate()
+                {
+                    let act_doc = by_id[actual_id];
+                    match sort_key {
+                        "name" => assert_eq!(
+                            act_doc.member_name.to_lowercase(),
+                            exp_doc.member_name.to_lowercase(),
+                            "mismatch at idx={idx} for sort=name order={order_str}"
+                        ),
+                        "member_number" => assert_eq!(
+                            act_doc.member_number.to_lowercase(),
+                            exp_doc.member_number.to_lowercase(),
+                            "mismatch at idx={idx} for sort=member_number order={order_str}"
+                        ),
+                        "society" => {
+                            assert_eq!(
+                                act_doc.society_name.to_lowercase(),
+                                exp_doc.society_name.to_lowercase(),
+                                "society mismatch at idx={idx} order={order_str}"
+                            );
+                            assert_eq!(
+                                act_doc.sl_no, exp_doc.sl_no,
+                                "society sl_no tie-break mismatch at idx={idx} order={order_str}"
+                            );
+                        }
+                        "milk" => assert_eq!(
+                            act_doc.milk_quantity_liters, exp_doc.milk_quantity_liters,
+                            "mismatch at idx={idx} for sort=milk order={order_str}"
+                        ),
+                        "in_milk" => assert_eq!(
+                            act_doc.milch_animals_in_milk, exp_doc.milch_animals_in_milk,
+                            "mismatch at idx={idx} for sort=in_milk order={order_str}"
+                        ),
+                        "dry" => assert_eq!(
+                            act_doc.milch_animals_dry, exp_doc.milch_animals_dry,
+                            "mismatch at idx={idx} for sort=dry order={order_str}"
+                        ),
+                        "services" => assert_eq!(
+                            act_doc.services_count, exp_doc.services_count,
+                            "mismatch at idx={idx} for sort=services order={order_str}"
+                        ),
+                        "updated" => assert_eq!(
+                            act_doc.updated_at, exp_doc.updated_at,
+                            "mismatch at idx={idx} for sort=updated order={order_str}"
+                        ),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_multi_village_deep_page_hydration_bound_and_concurrent_delete() {
+    use aavin_membadu_backend::models::{MemberRecordDoc, ServiceEntry};
+    use aavin_membadu_backend::routes::records::{
+        hydrate_ordered_records, with_multi_village_sort_metrics,
+    };
+    use chrono::Utc;
+    use mongodb::bson::{doc, oid::ObjectId};
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    with_test_app(5, |ctx| async move {
+        let admin_pass = admin_seed_password();
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_pass).await;
+
+        let villages = [
+            "thirumanagalam",
+            "melur",
+            "usilampatti",
+            "chelampatti",
+            "vadipati",
+        ];
+        for vid in villages {
+            ctx.db
+                .records_collection(vid)
+                .delete_many(doc! {})
+                .await
+                .unwrap();
+        }
+
+        // Seed 200 records per village (1,000 total) with populated service maps.
+        let now = Utc::now();
+        let mut sample_winners: Vec<(String, ObjectId)> = Vec::new();
+        for (v_idx, vid) in villages.iter().enumerate() {
+            let mut batch = Vec::with_capacity(200);
+            for i in 1..=200_i64 {
+                let mut services = BTreeMap::new();
+                for s_idx in 0..((i as usize + v_idx) % 8 + 1) {
+                    services.insert(
+                        format!("svc_{s_idx:02}"),
+                        ServiceEntry {
+                            received: true,
+                            detail: Some(format!("Beneficiary detail payload for {vid}-{i}-{s_idx}")),
+                        },
+                    );
+                }
+                let oid = ObjectId::new();
+                if i == 10 || i == 20 {
+                    sample_winners.push(((*vid).to_string(), oid));
+                }
+                batch.push(MemberRecordDoc {
+                    id: oid,
+                    village_id: (*vid).to_string(),
+                    society_id: format!("soc-{v_idx}"),
+                    society_name: format!("Society {}", (i % 5) + 1),
+                    society_code: format!("SOC-{v_idx}"),
+                    sl_no: i,
+                    member_number: format!("MEM-{v_idx}-{i:04}"),
+                    member_name: format!("Producer {:03} V{v_idx}", (i * 37 + v_idx as i64) % 200),
+                    milk_quantity_liters: ((i * 13 + v_idx as i64 * 7) % 100) as f64 + 0.5,
+                    milch_animals_in_milk: ((i + v_idx as i64) % 7) as u32,
+                    milch_animals_dry: ((i * 3 + v_idx as i64) % 5) as u32,
+                    services_count: services.len() as u32,
+                    services,
+                    source_sheet: "BulkSheet".to_string(),
+                    remarks: Some(format!("Extended remarks text for {vid} record {i}")),
+                    created_by: "admin".to_string(),
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
+            ctx.db
+                .records_collection(vid)
+                .insert_many(batch)
+                .await
+                .unwrap();
+        }
+
+        // Deep sorted page: page=20, limit=25 => offset=475, per_village_cap=500 (capped to 200/village = 1,000 keys)
+        for uri in [
+            "/api/records?sort=milk&order=desc&page=20&limit=25&include_summary=false",
+            "/api/records?sort=name&order=asc&page=20&limit=25&include_summary=false",
+            "/api/records?sort=society&order=desc&page=20&limit=25&include_summary=false",
+            "/api/records?sort=services&order=desc&page=20&limit=25&include_summary=false",
+        ] {
+            let started = Instant::now();
+            let ((status, _, body), metrics) = with_multi_village_sort_metrics(|| {
+                send_json(&ctx.app, Method::GET, uri, Some(&admin_token), None)
+            })
+            .await;
+            let elapsed = started.elapsed();
+            assert_eq!(status, StatusCode::OK, "failed for {uri}: {body}");
+            assert_eq!(body["records"].as_array().unwrap().len(), 25);
+            assert_eq!(body["pagination"]["total_items"], 1000);
+            assert_eq!(body["pagination"]["page"], 20);
+            // Must hydrate at most `limit` (25) full documents instead of 1,000.
+            assert_eq!(
+                metrics.full_docs_hydrated, 25,
+                "deep page {uri} hydrated {} full docs instead of 25",
+                metrics.full_docs_hydrated
+            );
+            assert_eq!(metrics.projected_keys_fetched, 1000);
+            eprintln!(
+                "two-phase deep page {uri}: elapsed={elapsed:?} projected_keys={} hydrated_docs={}",
+                metrics.projected_keys_fetched, metrics.full_docs_hydrated
+            );
+        }
+
+        // Concurrent deletion scenario: delete two winners between Phase 2a and Phase 2b.
+        let deleted_a = sample_winners[2].clone();
+        let deleted_b = sample_winners[7].clone();
+        ctx.db
+            .records_collection(&deleted_a.0)
+            .delete_one(doc! { "_id": deleted_a.1 })
+            .await
+            .unwrap();
+        ctx.db
+            .records_collection(&deleted_b.0)
+            .delete_one(doc! { "_id": deleted_b.1 })
+            .await
+            .unwrap();
+
+        let (hydrated, metrics) = with_multi_village_sort_metrics(|| {
+            hydrate_ordered_records(&ctx.db, &sample_winners)
+        })
+        .await;
+        let hydrated = hydrated.expect("hydration must succeed even with deleted winners");
+        let expected_ids: Vec<ObjectId> = sample_winners
+            .iter()
+            .filter(|(_, id)| *id != deleted_a.1 && *id != deleted_b.1)
+            .map(|(_, id)| *id)
+            .collect();
+        let actual_ids: Vec<ObjectId> = hydrated.iter().map(|d| d.id).collect();
+        assert_eq!(actual_ids, expected_ids);
+        assert_eq!(metrics.full_docs_hydrated, expected_ids.len());
+    })
+    .await;
+}
