@@ -168,7 +168,7 @@ export type PaginationMeta = {
 
 export type RecordsListResponse = {
   records: MemberRecord[];
-  summary: RecordsSummary;
+  summary?: RecordsSummary;
   pagination: PaginationMeta;
 };
 

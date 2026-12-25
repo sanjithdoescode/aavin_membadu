@@ -1,5 +1,7 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
     io::Cursor,
     sync::Arc,
 };
@@ -37,6 +39,27 @@ use crate::{
     AppState,
 };
 
+tokio::task_local! {
+    static VILLAGE_SUMMARY_AGG_COUNT: Cell<usize>;
+}
+
+/// Runs an async block while counting how many times `fetch_village_summary`
+/// is invoked within the current task. Useful for regression tests asserting
+/// that `include_summary=false` skips full-collection summary aggregations.
+pub async fn with_village_summary_counter<F, Fut, T>(f: F) -> (T, usize)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = T>,
+{
+    VILLAGE_SUMMARY_AGG_COUNT
+        .scope(Cell::new(0), async move {
+            let res = f().await;
+            let count = VILLAGE_SUMMARY_AGG_COUNT.with(|c| c.get());
+            (res, count)
+        })
+        .await
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RecordsQuery {
     pub village_id: Option<String>,
@@ -50,6 +73,7 @@ pub struct RecordsQuery {
     pub order: Option<String>,
     pub page: Option<usize>,
     pub limit: Option<usize>,
+    pub include_summary: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -82,7 +106,8 @@ pub struct RecordsSummary {
 #[derive(Debug, Serialize)]
 pub struct RecordsListResponse {
     pub records: Vec<MemberRecordDto>,
-    pub summary: RecordsSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<RecordsSummary>,
     pub pagination: PaginationMeta,
 }
 
@@ -537,6 +562,7 @@ async fn fetch_village_summary(
     village_id: &str,
     scope_match: &Document,
 ) -> Result<VillageSummaryAgg, AppError> {
+    let _ = VILLAGE_SUMMARY_AGG_COUNT.try_with(|c| c.set(c.get() + 1));
     let col = db.records_collection(village_id);
     let svc_expr = services_count_expr();
 
@@ -778,12 +804,19 @@ pub async fn list_records(
     let scoped_villages = auth.resolve_scope_villages(query.village_id.as_deref(), &all_village_ids)?;
     let society_filter = auth.resolve_society_filter(query.society_id.as_deref())?;
 
+    let include_summary = query.include_summary.unwrap_or(true);
     let custom_schemes = load_custom_schemes(&state).await?;
-    let societies = load_societies_for_villages(&state, &scoped_villages).await?;
-    let visible_societies: Vec<MilkSocietyDoc> = societies
-        .into_iter()
-        .filter(|s| !auth.is_society_user() || auth.society_id.as_deref() == Some(s.society_id.as_str()))
-        .collect();
+    let visible_societies: Vec<MilkSocietyDoc> = if include_summary {
+        load_societies_for_villages(&state, &scoped_villages)
+            .await?
+            .into_iter()
+            .filter(|s| {
+                !auth.is_society_user() || auth.society_id.as_deref() == Some(s.society_id.as_str())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let sort_key = query.sort.as_deref().unwrap_or("sl_no");
     let desc = query.order.as_deref().unwrap_or("asc") == "desc";
@@ -793,7 +826,7 @@ pub async fn list_records(
     if scoped_villages.is_empty() {
         return Ok(Json(RecordsListResponse {
             records: Vec::new(),
-            summary: finalize_summary(Vec::new(), &visible_societies),
+            summary: include_summary.then(|| finalize_summary(Vec::new(), &visible_societies)),
             pagination: PaginationMeta {
                 page: 1,
                 limit,
@@ -828,19 +861,6 @@ pub async fn list_records(
         let vid = &scoped_villages[0];
         let optimistic_offset = (requested_page - 1) * limit;
 
-        let summary_fut = fetch_village_summary(&state.db, vid, &scope_match);
-        let count_fut = async {
-            if has_extra_table_filters {
-                let c = state
-                    .db
-                    .records_collection(vid)
-                    .count_documents(full_filter.clone())
-                    .await?;
-                Ok::<Option<usize>, AppError>(Some(c as usize))
-            } else {
-                Ok(None)
-            }
-        };
         let page_fut = fetch_village_page_docs(
             &state.db,
             vid,
@@ -851,10 +871,37 @@ pub async fn list_records(
             limit,
         );
 
-        let (village_summary, filtered_count_opt, mut page_docs) =
-            tokio::try_join!(summary_fut, count_fut, page_fut)?;
+        let (village_summary_opt, total_items, mut page_docs) = if include_summary {
+            let summary_fut = fetch_village_summary(&state.db, vid, &scope_match);
+            let count_fut = async {
+                if has_extra_table_filters {
+                    let c = state
+                        .db
+                        .records_collection(vid)
+                        .count_documents(full_filter.clone())
+                        .await?;
+                    Ok::<Option<usize>, AppError>(Some(c as usize))
+                } else {
+                    Ok(None)
+                }
+            };
+            let (village_summary, filtered_count_opt, page_docs) =
+                tokio::try_join!(summary_fut, count_fut, page_fut)?;
+            let total_items = filtered_count_opt.unwrap_or(village_summary.total_records);
+            (Some(village_summary), total_items, page_docs)
+        } else {
+            let count_fut = async {
+                let c = state
+                    .db
+                    .records_collection(vid)
+                    .count_documents(full_filter.clone())
+                    .await?;
+                Ok::<usize, AppError>(c as usize)
+            };
+            let (total_items, page_docs) = tokio::try_join!(count_fut, page_fut)?;
+            (None, total_items, page_docs)
+        };
 
-        let total_items = filtered_count_opt.unwrap_or(village_summary.total_records);
         let total_pages = total_items.div_ceil(limit);
         let effective_pages = total_pages.max(1);
         let page = requested_page.clamp(1, effective_pages);
@@ -873,7 +920,8 @@ pub async fn list_records(
             .await?;
         }
 
-        let summary = finalize_summary(vec![village_summary], &visible_societies);
+        let summary =
+            village_summary_opt.map(|vs| finalize_summary(vec![vs], &visible_societies));
         let records = page_docs
             .into_iter()
             .map(|d| MemberRecordDto::from_doc(d, &custom_schemes))
@@ -900,46 +948,69 @@ pub async fn list_records(
         ordered_villages.reverse();
     }
 
-    // Phase 1: concurrently gather per-village summary ($facet) and filtered count.
-    let phase1_results: Vec<(String, VillageSummaryAgg, usize)> = stream::iter(ordered_villages.iter().cloned())
-        .map(|vid| {
-            let db = state.db.clone();
-            let scope_m = scope_match.clone();
-            let filter_m = full_filter.clone();
-            async move {
-                let summary_fut = fetch_village_summary(&db, &vid, &scope_m);
-                let count_fut = async {
-                    if has_extra_table_filters {
+    // Phase 1: concurrently gather per-village filtered count (and summary $facet when requested).
+    let phase1_results: Vec<(String, Option<VillageSummaryAgg>, usize)> =
+        stream::iter(ordered_villages.iter().cloned())
+            .map(|vid| {
+                let db = state.db.clone();
+                let scope_m = scope_match.clone();
+                let filter_m = full_filter.clone();
+                async move {
+                    if include_summary {
+                        let summary_fut = fetch_village_summary(&db, &vid, &scope_m);
+                        let count_fut = async {
+                            if has_extra_table_filters {
+                                let c = db
+                                    .records_collection(&vid)
+                                    .count_documents(filter_m)
+                                    .await?;
+                                Ok::<Option<usize>, AppError>(Some(c as usize))
+                            } else {
+                                Ok(None)
+                            }
+                        };
+                        let (v_summary, count_opt) = tokio::try_join!(summary_fut, count_fut)?;
+                        let v_filtered = count_opt.unwrap_or(v_summary.total_records);
+                        Ok::<(String, Option<VillageSummaryAgg>, usize), AppError>((
+                            vid,
+                            Some(v_summary),
+                            v_filtered,
+                        ))
+                    } else {
                         let c = db
                             .records_collection(&vid)
                             .count_documents(filter_m)
                             .await?;
-                        Ok::<Option<usize>, AppError>(Some(c as usize))
-                    } else {
-                        Ok(None)
+                        Ok::<(String, Option<VillageSummaryAgg>, usize), AppError>((
+                            vid,
+                            None,
+                            c as usize,
+                        ))
                     }
-                };
-                let (v_summary, count_opt) = tokio::try_join!(summary_fut, count_fut)?;
-                let v_filtered = count_opt.unwrap_or(v_summary.total_records);
-                Ok::<(String, VillageSummaryAgg, usize), AppError>((vid, v_summary, v_filtered))
-            }
-        })
-        .buffer_unordered(MULTI_VILLAGE_CONCURRENCY)
-        .try_collect()
-        .await?;
+                }
+            })
+            .buffer_unordered(MULTI_VILLAGE_CONCURRENCY)
+            .try_collect()
+            .await?;
 
     let mut counts_by_village: HashMap<String, usize> =
         HashMap::with_capacity(phase1_results.len());
-    let mut village_summaries = Vec::with_capacity(phase1_results.len());
+    let mut village_summaries = if include_summary {
+        Vec::with_capacity(phase1_results.len())
+    } else {
+        Vec::new()
+    };
     let mut total_items = 0_usize;
 
-    for (vid, v_summary, v_filtered) in phase1_results {
+    for (vid, v_summary_opt, v_filtered) in phase1_results {
         total_items += v_filtered;
         counts_by_village.insert(vid, v_filtered);
-        village_summaries.push(v_summary);
+        if let Some(v_summary) = v_summary_opt {
+            village_summaries.push(v_summary);
+        }
     }
 
-    let summary = finalize_summary(village_summaries, &visible_societies);
+    let summary = include_summary.then(|| finalize_summary(village_summaries, &visible_societies));
     let total_pages = total_items.div_ceil(limit);
     let effective_pages = total_pages.max(1);
     let page = requested_page.clamp(1, effective_pages);
@@ -2298,5 +2369,59 @@ mod tests {
             Some("a+b"),
         );
         assert!(compound.contains_key("$and"));
+    }
+
+    #[test]
+    fn records_query_include_summary_deserializes_and_defaults_to_true() {
+        let omitted: RecordsQuery =
+            axum::extract::Query::<RecordsQuery>::try_from_uri(&"/api/records?page=2".parse().unwrap())
+                .unwrap()
+                .0;
+        assert_eq!(omitted.include_summary, None);
+        assert!(omitted.include_summary.unwrap_or(true));
+
+        let explicit_true: RecordsQuery = axum::extract::Query::<RecordsQuery>::try_from_uri(
+            &"/api/records?include_summary=true".parse().unwrap(),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(explicit_true.include_summary, Some(true));
+
+        let explicit_false: RecordsQuery = axum::extract::Query::<RecordsQuery>::try_from_uri(
+            &"/api/records?include_summary=false".parse().unwrap(),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(explicit_false.include_summary, Some(false));
+    }
+
+    #[test]
+    fn records_list_response_omits_summary_key_when_none() {
+        let pagination = PaginationMeta {
+            page: 1,
+            limit: 25,
+            total_items: 0,
+            total_pages: 0,
+            has_prev: false,
+            has_next: false,
+        };
+
+        let without_summary = RecordsListResponse {
+            records: Vec::new(),
+            summary: None,
+            pagination: pagination.clone(),
+        };
+        let val_without = serde_json::to_value(&without_summary).unwrap();
+        assert!(val_without.get("summary").is_none());
+        assert!(val_without.get("records").is_some());
+        assert!(val_without.get("pagination").is_some());
+
+        let with_summary = RecordsListResponse {
+            records: Vec::new(),
+            summary: Some(finalize_summary(Vec::new(), &[])),
+            pagination,
+        };
+        let val_with = serde_json::to_value(&with_summary).unwrap();
+        assert!(val_with.get("summary").is_some());
     }
 }

@@ -2494,3 +2494,122 @@ async fn test_export_filter_sort_pushdown_ids_and_ordering() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_records_include_summary_skips_aggregation_and_preserves_pagination() {
+    with_test_app(20, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // 1. Multi-village default (omitted include_summary) returns summary and runs fetch_village_summary
+        let ((st_default, _, body_default), agg_default) =
+            aavin_membadu_backend::routes::records::with_village_summary_counter(|| {
+                send_json(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/records?page=1&limit=10&sort=sl_no&order=asc",
+                    Some(&admin_token),
+                    None,
+                )
+            })
+            .await;
+        assert_eq!(st_default, StatusCode::OK);
+        assert!(agg_default > 0, "default request should execute summary aggregation");
+        assert!(body_default.get("summary").is_some(), "default request must include summary");
+
+        // 2. Multi-village include_summary=false omits summary, runs 0 aggregations, and matches records + pagination
+        let ((st_no_sum, _, body_no_sum), agg_no_sum) =
+            aavin_membadu_backend::routes::records::with_village_summary_counter(|| {
+                send_json(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/records?page=1&limit=10&sort=sl_no&order=asc&include_summary=false",
+                    Some(&admin_token),
+                    None,
+                )
+            })
+            .await;
+        assert_eq!(st_no_sum, StatusCode::OK);
+        assert_eq!(agg_no_sum, 0, "include_summary=false must not invoke fetch_village_summary");
+        assert!(body_no_sum.get("summary").is_none(), "summary key must be omitted when include_summary=false");
+        assert_eq!(body_no_sum["pagination"], body_default["pagination"]);
+        assert_eq!(body_no_sum["records"], body_default["records"]);
+
+        // 3. Multi-village filtered + non-default sort with include_summary=false matches include_summary=true
+        let ((st_filt_true, _, body_filt_true), agg_filt_true) =
+            aavin_membadu_backend::routes::records::with_village_summary_counter(|| {
+                send_json(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/records?tab=high_yield&sort=milk&order=desc&page=1&limit=5&include_summary=true",
+                    Some(&admin_token),
+                    None,
+                )
+            })
+            .await;
+        assert_eq!(st_filt_true, StatusCode::OK);
+        assert!(agg_filt_true > 0);
+        assert!(body_filt_true.get("summary").is_some());
+
+        let ((st_filt_false, _, body_filt_false), agg_filt_false) =
+            aavin_membadu_backend::routes::records::with_village_summary_counter(|| {
+                send_json(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/records?tab=high_yield&sort=milk&order=desc&page=1&limit=5&include_summary=false",
+                    Some(&admin_token),
+                    None,
+                )
+            })
+            .await;
+        assert_eq!(st_filt_false, StatusCode::OK);
+        assert_eq!(agg_filt_false, 0);
+        assert!(body_filt_false.get("summary").is_none());
+        assert_eq!(body_filt_false["pagination"], body_filt_true["pagination"]);
+        assert_eq!(body_filt_false["records"], body_filt_true["records"]);
+
+        // 4. Single-village unfiltered and filtered with include_summary=false
+        for qs in [
+            "village_id=melur&page=1&limit=5",
+            "village_id=melur&tab=high_yield&page=1&limit=5",
+        ] {
+            let uri_t = format!("/api/records?{qs}&include_summary=true");
+            let ((st_t, _, body_t), agg_t) =
+                aavin_membadu_backend::routes::records::with_village_summary_counter(|| {
+                    send_json(&ctx.app, Method::GET, &uri_t, Some(&admin_token), None)
+                })
+                .await;
+            assert_eq!(st_t, StatusCode::OK);
+            assert_eq!(agg_t, 1);
+            assert!(body_t.get("summary").is_some());
+
+            let uri_f = format!("/api/records?{qs}&include_summary=false");
+            let ((st_f, _, body_f), agg_f) =
+                aavin_membadu_backend::routes::records::with_village_summary_counter(|| {
+                    send_json(&ctx.app, Method::GET, &uri_f, Some(&admin_token), None)
+                })
+                .await;
+            assert_eq!(st_f, StatusCode::OK);
+            assert_eq!(agg_f, 0);
+            assert!(body_f.get("summary").is_none());
+            assert_eq!(body_f["pagination"], body_t["pagination"]);
+            assert_eq!(body_f["records"], body_t["records"]);
+        }
+
+        // 5. Village user authorization scope is still enforced when include_summary=false
+        let (vil_token, _) = login_as(&ctx.app, "thirumangalam", "Aavin@2026").await;
+        let ((st_forb, _, _), agg_forb) =
+            aavin_membadu_backend::routes::records::with_village_summary_counter(|| {
+                send_json(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/records?village_id=melur&include_summary=false",
+                    Some(&vil_token),
+                    None,
+                )
+            })
+            .await;
+        assert_eq!(st_forb, StatusCode::FORBIDDEN);
+        assert_eq!(agg_forb, 0);
+    })
+    .await;
+}

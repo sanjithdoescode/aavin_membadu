@@ -131,6 +131,7 @@ export type RecordFilters = {
   order?: "asc" | "desc";
   page?: number;
   limit?: number;
+  include_summary?: boolean;
 };
 
 export async function fetchRecords(filters: RecordFilters = {}, signal?: AbortSignal): Promise<RecordsListResponse> {
@@ -146,6 +147,7 @@ export async function fetchRecords(filters: RecordFilters = {}, signal?: AbortSi
   if (filters.order) params.set("order", filters.order);
   if (filters.page) params.set("page", String(filters.page));
   if (filters.limit) params.set("limit", String(filters.limit));
+  if (filters.include_summary !== undefined) params.set("include_summary", String(filters.include_summary));
   const qs = params.toString();
   return request<RecordsListResponse>(`/api/records${qs ? `?${qs}` : ""}`, signal ? { signal } : undefined);
 }
