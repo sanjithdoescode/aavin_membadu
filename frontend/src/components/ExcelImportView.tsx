@@ -1,21 +1,198 @@
 import { AlertTriangle, CheckCircle2, Download, FileSpreadsheet, Upload } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { memo, type UIEvent, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DashboardButton } from "@/components/block/dashboard-shell";
 import { commitSpreadsheetImport, downloadExportFile, previewSpreadsheetImport } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type {
   CustomScheme,
   ImportPreviewResponse,
+  ImportRowCandidate,
   MilkSocietyInfo,
   VillageInfo,
   VillageUser,
 } from "@/types/membadu";
 
+const EMPTY_CUSTOM_SCHEMES: CustomScheme[] = [];
+const PREVIEW_ROW_HEIGHT = 36;
+const PREVIEW_DEFAULT_VIEWPORT_HEIGHT = 384;
+const PREVIEW_OVERSCAN_ROWS = 6;
+
+function countReceivedServices(services: ImportRowCandidate["services"]): number {
+  let count = 0;
+  for (const key in services) {
+    if (Object.prototype.hasOwnProperty.call(services, key) && services[key]?.received) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function computeVisibleRange(
+  totalRows: number,
+  scrollTop: number,
+  viewportHeight: number,
+): { startIndex: number; endIndex: number } {
+  if (totalRows <= 0) {
+    return { startIndex: 0, endIndex: 0 };
+  }
+  const visibleCount = Math.ceil(viewportHeight / PREVIEW_ROW_HEIGHT);
+  const rawStart = Math.floor(Math.max(0, scrollTop) / PREVIEW_ROW_HEIGHT);
+  const startIndex = Math.max(0, rawStart - PREVIEW_OVERSCAN_ROWS);
+  const endIndex = Math.min(totalRows, rawStart + visibleCount + PREVIEW_OVERSCAN_ROWS);
+  return { startIndex, endIndex };
+}
+
+const ImportPreviewTable = memo(function ImportPreviewTable({
+  rows,
+  totalServiceSlots,
+}: {
+  rows: ImportRowCandidate[];
+  totalServiceSlots: number;
+}) {
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [range, setRange] = useState(() =>
+    computeVisibleRange(rows.length, 0, PREVIEW_DEFAULT_VIEWPORT_HEIGHT),
+  );
+
+  const receivedCounts = useMemo(
+    () => rows.map((row) => countReceivedServices(row.services)),
+    [rows],
+  );
+
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (container) {
+      container.scrollTop = 0;
+    }
+    const viewportHeight = container?.clientHeight || PREVIEW_DEFAULT_VIEWPORT_HEIGHT;
+    const next = computeVisibleRange(rows.length, 0, viewportHeight);
+    setRange((prev) =>
+      prev.startIndex === next.startIndex && prev.endIndex === next.endIndex ? prev : next,
+    );
+  }, [rows]);
+
+  const handleScroll = useCallback(
+    (e: UIEvent<HTMLDivElement>) => {
+      const target = e.currentTarget;
+      const viewportHeight = target.clientHeight || PREVIEW_DEFAULT_VIEWPORT_HEIGHT;
+      const next = computeVisibleRange(rows.length, target.scrollTop, viewportHeight);
+      setRange((prev) =>
+        prev.startIndex === next.startIndex && prev.endIndex === next.endIndex ? prev : next,
+      );
+    },
+    [rows.length],
+  );
+
+  const safeStart = Math.min(range.startIndex, rows.length);
+  const safeEnd = Math.min(Math.max(range.endIndex, safeStart), rows.length);
+  const visibleRows = rows.slice(safeStart, safeEnd);
+  const topSpacerHeight = safeStart * PREVIEW_ROW_HEIGHT;
+  const bottomSpacerHeight = Math.max(0, rows.length - safeEnd) * PREVIEW_ROW_HEIGHT;
+
+  return (
+    <div
+      ref={scrollContainerRef}
+      onScroll={handleScroll}
+      className="obsidian-dashboard-shell-scroll max-h-96 overflow-auto"
+    >
+      <table className="w-full border-collapse text-left text-xs">
+        <thead>
+          <tr className="border-b border-(--obsidian-dashboard-shell-border) text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
+            <th className="whitespace-nowrap px-3 py-2 font-normal">Status</th>
+            <th className="whitespace-nowrap px-3 py-2 font-normal">Milk Society</th>
+            <th className="whitespace-nowrap px-3 py-2 font-normal">Sheet</th>
+            <th className="whitespace-nowrap px-3 py-2 font-normal">Sl. No.</th>
+            <th className="whitespace-nowrap px-3 py-2 font-normal">Member No.</th>
+            <th className="whitespace-nowrap px-3 py-2 font-normal">Member Name</th>
+            <th className="whitespace-nowrap px-3 py-2 font-normal">Milk (L)</th>
+            <th className="whitespace-nowrap px-3 py-2 font-normal">In Milk / Dry</th>
+            <th className="whitespace-nowrap px-3 py-2 font-normal">Services Found</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-(--obsidian-dashboard-shell-border)">
+          {topSpacerHeight > 0 && (
+            <tr aria-hidden="true" data-virtual-spacer="top" className="border-0">
+              <td colSpan={9} className="border-0 p-0" style={{ height: topSpacerHeight }} />
+            </tr>
+          )}
+          {visibleRows.map((r, offset) => {
+            const idx = safeStart + offset;
+            const svcCount = receivedCounts[idx] ?? 0;
+            return (
+              <tr key={`${r.sheet_name}-${r.row_number}-${idx}`} className="h-9">
+                <td className="whitespace-nowrap px-3 py-2">
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium",
+                      r.status === "new"
+                        ? "bg-(--obsidian-dashboard-shell-muted) text-(--obsidian-dashboard-shell-success)"
+                        : "bg-(--obsidian-dashboard-shell-muted) text-(--obsidian-dashboard-shell-warning)",
+                    )}
+                  >
+                    {r.status === "new" ? "New" : "Exists"}
+                  </span>
+                  {(r.warnings?.length ?? 0) > 0 && (
+                    <span
+                      title={(r.warnings ?? []).join("; ")}
+                      className="ml-1 inline-flex align-middle text-(--obsidian-dashboard-shell-warning)"
+                    >
+                      <AlertTriangle className="size-3" />
+                    </span>
+                  )}
+                </td>
+                <td
+                  title={r.society_name || "Default"}
+                  className="max-w-36 truncate whitespace-nowrap px-3 py-2 text-(--obsidian-dashboard-shell-text-muted)"
+                >
+                  {r.society_name || "Default"}
+                </td>
+                <td
+                  title={r.sheet_name}
+                  className="max-w-36 truncate whitespace-nowrap px-3 py-2 text-(--obsidian-dashboard-shell-text-muted)"
+                >
+                  {r.sheet_name}
+                </td>
+                <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums">{r.sl_no}</td>
+                <td
+                  title={r.member_number}
+                  className="max-w-36 truncate whitespace-nowrap px-3 py-2 font-mono"
+                >
+                  {r.member_number}
+                </td>
+                <td
+                  title={r.member_name}
+                  className="max-w-48 truncate whitespace-nowrap px-3 py-2 font-medium"
+                >
+                  {r.member_name}
+                </td>
+                <td className="whitespace-nowrap px-3 py-2 tabular-nums">
+                  {r.milk_quantity_liters}
+                </td>
+                <td className="whitespace-nowrap px-3 py-2 tabular-nums">
+                  {r.milch_animals_in_milk} / {r.milch_animals_dry}
+                </td>
+                <td className="whitespace-nowrap px-3 py-2 tabular-nums">
+                  {svcCount} / {totalServiceSlots}
+                </td>
+              </tr>
+            );
+          })}
+          {bottomSpacerHeight > 0 && (
+            <tr aria-hidden="true" data-virtual-spacer="bottom" className="border-0">
+              <td colSpan={9} className="border-0 p-0" style={{ height: bottomSpacerHeight }} />
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+});
+
 export function ExcelImportView({
   user,
   villages,
   milkSocieties,
-  customSchemes = [],
+  customSchemes = EMPTY_CUSTOM_SCHEMES,
   defaultVillageId,
   defaultSocietyId,
   onImported,
@@ -63,7 +240,10 @@ export function ExcelImportView({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const totalServiceSlots = 24 + customSchemes.filter((c) => c.active).length;
+  const totalServiceSlots = useMemo(
+    () => 24 + customSchemes.filter((c) => c.active).length,
+    [customSchemes],
+  );
 
   const clearPreview = () => {
     setPreview(null);
@@ -330,63 +510,7 @@ export function ExcelImportView({
                 </span>
               )}
             </div>
-            <div className="obsidian-dashboard-shell-scroll max-h-96 overflow-auto">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-(--obsidian-dashboard-shell-border) text-[11px] text-(--obsidian-dashboard-shell-text-subtle)">
-                    <th className="px-3 py-2 font-normal">Status</th>
-                    <th className="px-3 py-2 font-normal">Milk Society</th>
-                    <th className="px-3 py-2 font-normal">Sheet</th>
-                    <th className="px-3 py-2 font-normal">Sl. No.</th>
-                    <th className="px-3 py-2 font-normal">Member No.</th>
-                    <th className="px-3 py-2 font-normal">Member Name</th>
-                    <th className="px-3 py-2 font-normal">Milk (L)</th>
-                    <th className="px-3 py-2 font-normal">In Milk / Dry</th>
-                    <th className="px-3 py-2 font-normal">Services Found</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-(--obsidian-dashboard-shell-border)">
-                  {preview.rows.map((r, idx) => {
-                    const svcCount = Object.values(r.services).filter((s) => s.received).length;
-                    return (
-                      <tr key={`${r.sheet_name}-${r.row_number}-${idx}`}>
-                        <td className="whitespace-nowrap px-3 py-2">
-                          <span
-                            className={cn(
-                              "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium",
-                              r.status === "new"
-                                ? "bg-(--obsidian-dashboard-shell-muted) text-(--obsidian-dashboard-shell-success)"
-                                : "bg-(--obsidian-dashboard-shell-muted) text-(--obsidian-dashboard-shell-warning)",
-                            )}
-                          >
-                            {r.status === "new" ? "New" : "Exists"}
-                          </span>
-                          {(r.warnings?.length ?? 0) > 0 && (
-                            <span title={(r.warnings ?? []).join("; ")} className="ml-1 inline-flex align-middle text-(--obsidian-dashboard-shell-warning)">
-                              <AlertTriangle className="size-3" />
-                            </span>
-                          )}
-                        </td>
-                        <td className="max-w-36 truncate px-3 py-2 text-(--obsidian-dashboard-shell-text-muted)">
-                          {r.society_name || "Default"}
-                        </td>
-                        <td className="max-w-36 truncate px-3 py-2 text-(--obsidian-dashboard-shell-text-muted)">{r.sheet_name}</td>
-                        <td className="px-3 py-2 font-mono tabular-nums">{r.sl_no}</td>
-                        <td className="px-3 py-2 font-mono">{r.member_number}</td>
-                        <td className="px-3 py-2 font-medium">{r.member_name}</td>
-                        <td className="px-3 py-2 tabular-nums">{r.milk_quantity_liters}</td>
-                        <td className="px-3 py-2 tabular-nums">
-                          {r.milch_animals_in_milk} / {r.milch_animals_dry}
-                        </td>
-                        <td className="px-3 py-2 tabular-nums">
-                          {svcCount} / {totalServiceSlots}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <ImportPreviewTable rows={preview.rows} totalServiceSlots={totalServiceSlots} />
           </div>
         </div>
       )}
