@@ -229,6 +229,9 @@ async fn resolve_village_society(
 
 pub(crate) const MULTI_VILLAGE_CONCURRENCY: usize = 8;
 const IMPORT_PREVIEW_IN_CHUNK_SIZE: usize = 5_000;
+const IMPORT_COMMIT_LOOKUP_CHUNK_SIZE: usize = 1_000;
+const IMPORT_COMMIT_INSERT_BATCH_SIZE: usize = 500;
+const IMPORT_COMMIT_REPLACE_CONCURRENCY: usize = 16;
 
 fn escape_regex(input: &str) -> String {
     let mut escaped = String::with_capacity(input.len() + 8);
@@ -1852,6 +1855,188 @@ pub async fn import_preview(
     }))
 }
 
+struct ValidatedImportRow {
+    row: ImportRowCandidate,
+    member_number: String,
+    member_name: String,
+}
+
+enum StagedImportRecord {
+    ExistingUnchanged(MemberRecordDoc),
+    Replace(MemberRecordDoc),
+    Insert(MemberRecordDoc),
+}
+
+struct StagedImportPlan {
+    to_insert: Vec<MemberRecordDoc>,
+    to_replace: Vec<MemberRecordDoc>,
+    inserted: usize,
+    updated: usize,
+    skipped: usize,
+}
+
+fn validate_import_rows(
+    rows: Vec<ImportRowCandidate>,
+) -> (Vec<ValidatedImportRow>, Vec<String>, usize) {
+    let mut valid_rows = Vec::with_capacity(rows.len());
+    let mut seen_numbers = HashSet::with_capacity(rows.len());
+    let mut distinct_numbers = Vec::new();
+    let mut invalid_skipped = 0_usize;
+
+    for row in rows {
+        let member_number = row.member_number.trim().to_string();
+        let member_name = row.member_name.trim().to_string();
+        if member_number.is_empty()
+            || member_name.is_empty()
+            || row.sl_no < 1
+            || !row.milk_quantity_liters.is_finite()
+            || row.milk_quantity_liters < 0.0
+        {
+            invalid_skipped += 1;
+            continue;
+        }
+        if seen_numbers.insert(member_number.clone()) {
+            distinct_numbers.push(member_number.clone());
+        }
+        valid_rows.push(ValidatedImportRow {
+            row,
+            member_number,
+            member_name,
+        });
+    }
+
+    (valid_rows, distinct_numbers, invalid_skipped)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_import_commit_rows(
+    valid_rows: Vec<ValidatedImportRow>,
+    existing_by_member: HashMap<String, MemberRecordDoc>,
+    auth: &AuthUser,
+    target_village: &str,
+    societies: &[MilkSocietyDoc],
+    default_society: &MilkSocietyDoc,
+    upsert_existing: bool,
+    now: chrono::DateTime<Utc>,
+    initial_skipped: usize,
+) -> StagedImportPlan {
+    let mut staged: HashMap<String, StagedImportRecord> = existing_by_member
+        .into_iter()
+        .map(|(k, v)| (k, StagedImportRecord::ExistingUnchanged(v)))
+        .collect();
+
+    let mut inserted = 0_usize;
+    let mut updated = 0_usize;
+    let mut skipped = initial_skipped;
+
+    for ValidatedImportRow {
+        row,
+        member_number,
+        member_name,
+    } in valid_rows
+    {
+        let resolved_soc = if auth.is_society_user() {
+            default_society
+        } else {
+            row.society_id
+                .as_deref()
+                .and_then(|id| societies.iter().find(|s| s.society_id == id))
+                .unwrap_or(default_society)
+        };
+
+        if let Some(entry) = staged.get_mut(&member_number) {
+            if !upsert_existing {
+                skipped += 1;
+                continue;
+            }
+            let prev = match entry {
+                StagedImportRecord::ExistingUnchanged(doc)
+                | StagedImportRecord::Replace(doc)
+                | StagedImportRecord::Insert(doc) => doc,
+            };
+            if auth.is_society_user()
+                && auth.society_id.as_deref() != Some(prev.society_id.as_str())
+            {
+                skipped += 1;
+                continue;
+            }
+
+            let services = normalize_services_sparse(Some(row.services));
+            let services_count = count_received_services(&services) as u32;
+            let updated_doc = MemberRecordDoc {
+                id: prev.id,
+                village_id: prev.village_id.clone(),
+                society_id: resolved_soc.society_id.clone(),
+                society_name: resolved_soc.name.clone(),
+                society_code: resolved_soc.code.clone(),
+                sl_no: row.sl_no,
+                member_number,
+                member_name,
+                milk_quantity_liters: (row.milk_quantity_liters * 100.0).round() / 100.0,
+                milch_animals_in_milk: row.milch_animals_in_milk,
+                milch_animals_dry: row.milch_animals_dry,
+                services_count,
+                services,
+                source_sheet: row.sheet_name,
+                remarks: prev.remarks.clone(),
+                created_by: prev.created_by.clone(),
+                created_at: prev.created_at,
+                updated_at: now,
+            };
+            match entry {
+                StagedImportRecord::Insert(doc) => *doc = updated_doc,
+                StagedImportRecord::ExistingUnchanged(_) | StagedImportRecord::Replace(_) => {
+                    *entry = StagedImportRecord::Replace(updated_doc);
+                }
+            }
+            updated += 1;
+        } else {
+            let services = normalize_services_sparse(Some(row.services));
+            let services_count = count_received_services(&services) as u32;
+            let new_doc = MemberRecordDoc {
+                id: ObjectId::new(),
+                village_id: target_village.to_string(),
+                society_id: resolved_soc.society_id.clone(),
+                society_name: resolved_soc.name.clone(),
+                society_code: resolved_soc.code.clone(),
+                sl_no: row.sl_no,
+                member_number: member_number.clone(),
+                member_name,
+                milk_quantity_liters: (row.milk_quantity_liters * 100.0).round() / 100.0,
+                milch_animals_in_milk: row.milch_animals_in_milk,
+                milch_animals_dry: row.milch_animals_dry,
+                services_count,
+                services,
+                source_sheet: row.sheet_name,
+                remarks: None,
+                created_by: auth.username.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            staged.insert(member_number, StagedImportRecord::Insert(new_doc));
+            inserted += 1;
+        }
+    }
+
+    let mut to_insert = Vec::new();
+    let mut to_replace = Vec::new();
+    for entry in staged.into_values() {
+        match entry {
+            StagedImportRecord::Insert(doc) => to_insert.push(doc),
+            StagedImportRecord::Replace(doc) => to_replace.push(doc),
+            StagedImportRecord::ExistingUnchanged(_) => {}
+        }
+    }
+
+    StagedImportPlan {
+        to_insert,
+        to_replace,
+        inserted,
+        updated,
+        skipped,
+    }
+}
+
 pub async fn import_commit(
     auth: AuthUser,
     State(state): State<Arc<AppState>>,
@@ -1948,104 +2133,53 @@ pub async fn import_commit(
     let upsert_existing = mode == "upsert";
     let now = Utc::now();
 
-    let mut inserted = 0_usize;
-    let mut updated = 0_usize;
-    let mut skipped = 0_usize;
+    let (valid_rows, distinct_member_numbers, invalid_skipped) = validate_import_rows(parsed.rows);
 
-    for row in parsed.rows {
-        let member_number = row.member_number.trim().to_string();
-        let member_name = row.member_name.trim().to_string();
-        if member_number.is_empty()
-            || member_name.is_empty()
-            || row.sl_no < 1
-            || !row.milk_quantity_liters.is_finite()
-            || row.milk_quantity_liters < 0.0
-        {
-            skipped += 1;
-            continue;
-        }
-
-        let resolved_soc = if auth.is_society_user() {
-            &default_society
-        } else {
-            row.society_id
-                .as_deref()
-                .and_then(|id| societies.iter().find(|s| s.society_id == id))
-                .unwrap_or(&default_society)
-        };
-
-        let existing = col
-            .find_one(doc! { "member_number": &member_number })
+    let mut existing_by_member: HashMap<String, MemberRecordDoc> = HashMap::new();
+    for chunk in distinct_member_numbers.chunks(IMPORT_COMMIT_LOOKUP_CHUNK_SIZE) {
+        let mut cursor = col
+            .find(doc! { "member_number": { "$in": chunk } })
             .await?;
-
-        if let Some(prev) = existing {
-            if !upsert_existing {
-                skipped += 1;
-                continue;
-            }
-            if auth.is_society_user()
-                && auth.society_id.as_deref() != Some(prev.society_id.as_str())
-            {
-                skipped += 1;
-                continue;
-            }
-
-            let services = normalize_services_sparse(Some(row.services));
-            let services_count = count_received_services(&services) as u32;
-            let updated_doc = MemberRecordDoc {
-                id: prev.id,
-                village_id: prev.village_id,
-                society_id: resolved_soc.society_id.clone(),
-                society_name: resolved_soc.name.clone(),
-                society_code: resolved_soc.code.clone(),
-                sl_no: row.sl_no,
-                member_number,
-                member_name,
-                milk_quantity_liters: (row.milk_quantity_liters * 100.0).round() / 100.0,
-                milch_animals_in_milk: row.milch_animals_in_milk,
-                milch_animals_dry: row.milch_animals_dry,
-                services_count,
-                services,
-                source_sheet: row.sheet_name,
-                remarks: prev.remarks,
-                created_by: prev.created_by,
-                created_at: prev.created_at,
-                updated_at: now,
-            };
-            col.replace_one(doc! { "_id": prev.id }, &updated_doc).await?;
-            updated += 1;
-        } else {
-            let services = normalize_services_sparse(Some(row.services));
-            let services_count = count_received_services(&services) as u32;
-            let new_doc = MemberRecordDoc {
-                id: ObjectId::new(),
-                village_id: target_village.clone(),
-                society_id: resolved_soc.society_id.clone(),
-                society_name: resolved_soc.name.clone(),
-                society_code: resolved_soc.code.clone(),
-                sl_no: row.sl_no,
-                member_number,
-                member_name,
-                milk_quantity_liters: (row.milk_quantity_liters * 100.0).round() / 100.0,
-                milch_animals_in_milk: row.milch_animals_in_milk,
-                milch_animals_dry: row.milch_animals_dry,
-                services_count,
-                services,
-                source_sheet: row.sheet_name,
-                remarks: None,
-                created_by: auth.username.clone(),
-                created_at: now,
-                updated_at: now,
-            };
-            col.insert_one(new_doc).await?;
-            inserted += 1;
+        while let Some(existing_doc) = cursor.try_next().await? {
+            existing_by_member.insert(existing_doc.member_number.clone(), existing_doc);
         }
     }
 
+    let plan = stage_import_commit_rows(
+        valid_rows,
+        existing_by_member,
+        &auth,
+        &target_village,
+        &societies,
+        &default_society,
+        upsert_existing,
+        now,
+        invalid_skipped,
+    );
+
+    for chunk in plan.to_insert.chunks(IMPORT_COMMIT_INSERT_BATCH_SIZE) {
+        col.insert_many(chunk).await?;
+    }
+
+    if !plan.to_replace.is_empty() {
+        stream::iter(plan.to_replace)
+            .map(|updated_doc| {
+                let col = col.clone();
+                async move {
+                    col.replace_one(doc! { "_id": updated_doc.id }, &updated_doc)
+                        .await?;
+                    Ok::<(), AppError>(())
+                }
+            })
+            .buffer_unordered(IMPORT_COMMIT_REPLACE_CONCURRENCY)
+            .try_collect::<Vec<()>>()
+            .await?;
+    }
+
     Ok(Json(ImportCommitResponse {
-        inserted,
-        updated,
-        skipped,
+        inserted: plan.inserted,
+        updated: plan.updated,
+        skipped: plan.skipped,
     }))
 }
 
@@ -2740,5 +2874,87 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
         assert!(!needs_case_insensitive_collation("dry"));
         assert!(!needs_case_insensitive_collation("milk"));
         assert!(!needs_case_insensitive_collation("sl_no"));
+    }
+
+    #[test]
+    fn validate_and_stage_import_rows_handles_invalid_duplicates_and_modes() {
+        let now = Utc::now();
+        let default_soc = MilkSocietyDoc {
+            id: ObjectId::new(),
+            society_id: "soc-1".to_string(),
+            code: "SOC-1".to_string(),
+            name: "Society One".to_string(),
+            tamil_name: String::new(),
+            village_id: "v1".to_string(),
+            village_name: "Village One".to_string(),
+            bmc_code: "BMC-1".to_string(),
+            union_code: "U-1".to_string(),
+            district_code: "D-1".to_string(),
+            active: true,
+            created_by: "admin".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        let auth = AuthUser {
+            _user_id: "u-1".to_string(),
+            username: "soc_op".to_string(),
+            role: "society_user".to_string(),
+            village_id: "v1".to_string(),
+            village_name: "Village One".to_string(),
+            society_code: "SOC-1".to_string(),
+            society_id: Some("soc-1".to_string()),
+            society_name: Some("Society One".to_string()),
+        };
+
+        let make_row = |sl_no: i64, num: &str, name: &str, milk: f64| ImportRowCandidate {
+            row_number: 1,
+            sheet_name: "Sheet1".to_string(),
+            society_id: Some("soc-1".to_string()),
+            society_name: Some("Society One".to_string()),
+            sl_no,
+            member_number: num.to_string(),
+            member_name: name.to_string(),
+            milk_quantity_liters: milk,
+            milch_animals_in_milk: 1,
+            milch_animals_dry: 0,
+            services: BTreeMap::new(),
+            status: "new".to_string(),
+            warnings: Vec::new(),
+        };
+
+        let rows = vec![
+            make_row(1, "  ", "Empty Num", 10.0),
+            make_row(2, "M-BAD-NAME", "   ", 10.0),
+            make_row(0, "M-BAD-SL", "Zero Sl", 10.0),
+            make_row(3, "M-NEG-MILK", "Neg Milk", -5.0),
+            make_row(4, "M-NAN-MILK", "NaN Milk", f64::NAN),
+            make_row(5, " M-DUP ", "First Dup", 10.0),
+            make_row(6, "M-DUP", "Second Dup", 20.0),
+        ];
+
+        let (valid_rows, distinct_numbers, invalid_skipped) = validate_import_rows(rows);
+        assert_eq!(invalid_skipped, 5);
+        assert_eq!(valid_rows.len(), 2);
+        assert_eq!(distinct_numbers, vec!["M-DUP".to_string()]);
+
+        let plan = stage_import_commit_rows(
+            valid_rows,
+            HashMap::new(),
+            &auth,
+            "v1",
+            std::slice::from_ref(&default_soc),
+            &default_soc,
+            true,
+            now,
+            invalid_skipped,
+        );
+        assert_eq!(plan.inserted, 1);
+        assert_eq!(plan.updated, 1);
+        assert_eq!(plan.skipped, 5);
+        assert_eq!(plan.to_insert.len(), 1);
+        assert!(plan.to_replace.is_empty());
+        assert_eq!(plan.to_insert[0].member_name, "Second Dup");
+        assert_eq!(plan.to_insert[0].sl_no, 6);
+        assert_eq!(plan.to_insert[0].milk_quantity_liters, 20.0);
     }
 }
