@@ -202,144 +202,6 @@ async fn resolve_village_society(
         })
 }
 
-async fn load_records_for_villages(
-    state: &AppState,
-    village_ids: &[String],
-    custom_schemes: &[CustomSchemeDoc],
-) -> Result<Vec<MemberRecordDto>, AppError> {
-    let mut docs = Vec::new();
-    for vid in village_ids {
-        let col = state.db.records_collection(vid);
-        let mut cursor = col.find(doc! {}).await?;
-        while let Some(doc) = cursor.try_next().await? {
-            docs.push(MemberRecordDto::from_doc(doc, custom_schemes));
-        }
-    }
-    Ok(docs)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_record_filters(
-    records: Vec<MemberRecordDto>,
-    custom_schemes: &[CustomSchemeDoc],
-    society_filter: Option<&str>,
-    tab: Option<&str>,
-    service: Option<&str>,
-    category: Option<&str>,
-    source_sheet: Option<&str>,
-    search: Option<&str>,
-) -> Vec<MemberRecordDto> {
-    let search_q = search
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
-    let service_filter = service.filter(|s| !s.is_empty() && *s != "all");
-    let category_filter = category.filter(|s| !s.is_empty() && *s != "all");
-    let sheet_filter = source_sheet.filter(|s| !s.is_empty() && *s != "all");
-    let tab_filter = tab.unwrap_or("all");
-
-    records
-        .into_iter()
-        .filter(|r| {
-            if let Some(soc) = society_filter {
-                r.society_id == soc
-            } else {
-                true
-            }
-        })
-        .filter(|r| match tab_filter {
-            "high_yield" => r.milk_quantity_liters >= 80.0,
-            "in_milk" => r.milch_animals_in_milk > 0,
-            "multi_service" => r.services_count >= 5,
-            _ => true,
-        })
-        .filter(|r| {
-            if let Some(svc) = service_filter {
-                r.services.get(svc).is_some_and(|e| e.received)
-            } else {
-                true
-            }
-        })
-        .filter(|r| {
-            if let Some(cat) = category_filter {
-                let core_hit = SERVICE_COLUMNS
-                    .iter()
-                    .filter(|c| c.category == cat)
-                    .any(|c| r.services.get(c.key).is_some_and(|e| e.received));
-                let custom_hit = custom_schemes
-                    .iter()
-                    .filter(|c| c.category == cat)
-                    .any(|c| r.services.get(&c.key).is_some_and(|e| e.received));
-                core_hit || custom_hit
-            } else {
-                true
-            }
-        })
-        .filter(|r| {
-            if let Some(sheet) = sheet_filter {
-                r.source_sheet == sheet
-            } else {
-                true
-            }
-        })
-        .filter(|r| {
-            if let Some(ref q) = search_q {
-                r.member_name.to_lowercase().contains(q)
-                    || r.member_number.to_lowercase().contains(q)
-                    || r.society_name.to_lowercase().contains(q)
-                    || r.society_code.to_lowercase().contains(q)
-                    || r.village_id.to_lowercase().contains(q)
-                    || r.sl_no.to_string().contains(q)
-                    || r.source_sheet.to_lowercase().contains(q)
-                    || r.remarks
-                        .as_deref()
-                        .is_some_and(|rem| rem.to_lowercase().contains(q))
-                    || r.services.values().any(|s| {
-                        s.detail
-                            .as_deref()
-                            .is_some_and(|d| d.to_lowercase().contains(q))
-                    })
-            } else {
-                true
-            }
-        })
-        .collect()
-}
-
-fn sort_records(records: &mut [MemberRecordDto], sort_key: &str, desc: bool) {
-    records.sort_by(|a, b| {
-        let ord = match sort_key {
-            "name" => a
-                .member_name
-                .to_lowercase()
-                .cmp(&b.member_name.to_lowercase()),
-            "member_number" => a
-                .member_number
-                .to_lowercase()
-                .cmp(&b.member_number.to_lowercase()),
-            "society" => a
-                .society_name
-                .to_lowercase()
-                .cmp(&b.society_name.to_lowercase())
-                .then(a.sl_no.cmp(&b.sl_no)),
-            "milk" => a
-                .milk_quantity_liters
-                .partial_cmp(&b.milk_quantity_liters)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            "in_milk" => a.milch_animals_in_milk.cmp(&b.milch_animals_in_milk),
-            "dry" => a.milch_animals_dry.cmp(&b.milch_animals_dry),
-            "services" => a.services_count.cmp(&b.services_count),
-            "updated" => a.updated_at.cmp(&b.updated_at),
-            _ => a.village_id.cmp(&b.village_id).then(a.sl_no.cmp(&b.sl_no)),
-        };
-        if desc {
-            ord.reverse()
-        } else {
-            ord
-        }
-    });
-}
-
 pub(crate) const MULTI_VILLAGE_CONCURRENCY: usize = 8;
 const IMPORT_PREVIEW_IN_CHUNK_SIZE: usize = 5_000;
 
@@ -2027,33 +1889,9 @@ async fn load_records_for_export(
     custom_schemes: &[CustomSchemeDoc],
 ) -> Result<(Vec<MemberRecordDto>, String), AppError> {
     let all_village_ids = load_all_village_ids(state).await?;
-    let scoped_villages =
+    let mut scoped_villages =
         auth.resolve_scope_villages(query.village_id.as_deref(), &all_village_ids)?;
     let society_filter = auth.resolve_society_filter(query.society_id.as_deref())?;
-
-    let mut records = load_records_for_villages(state, &scoped_villages, custom_schemes).await?;
-    if let Some(ref ids_raw) = query.ids {
-        let wanted: HashSet<&str> = ids_raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !wanted.is_empty() {
-            records.retain(|r| wanted.contains(r.id.as_str()));
-        }
-    }
-
-    records = apply_record_filters(
-        records,
-        custom_schemes,
-        society_filter,
-        query.tab.as_deref(),
-        query.service.as_deref(),
-        query.category.as_deref(),
-        query.source_sheet.as_deref(),
-        query.search.as_deref(),
-    );
-    sort_records(&mut records, "sl_no", false);
 
     let scope_slug = if let Some(soc) = society_filter {
         soc.to_string()
@@ -2062,6 +1900,70 @@ async fn load_records_for_export(
     } else {
         "madurai-union".to_string()
     };
+
+    if scoped_villages.is_empty() {
+        return Ok((Vec::new(), scope_slug));
+    }
+
+    let ids_filter = if let Some(ref ids_raw) = query.ids {
+        let tokens: Vec<&str> = ids_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            None
+        } else {
+            let parsed_oids: Vec<ObjectId> = tokens
+                .into_iter()
+                .filter_map(|token| ObjectId::parse_str(token).ok())
+                .collect();
+            if parsed_oids.is_empty() {
+                return Ok((Vec::new(), scope_slug));
+            }
+            Some(doc! { "_id": { "$in": parsed_oids } })
+        }
+    } else {
+        None
+    };
+
+    let base_filter = build_record_filter_doc(
+        custom_schemes,
+        society_filter,
+        query.tab.as_deref(),
+        query.service.as_deref(),
+        query.category.as_deref(),
+        query.source_sheet.as_deref(),
+        query.search.as_deref(),
+    );
+
+    let filter = match ids_filter {
+        None => base_filter,
+        Some(id_doc) if base_filter.is_empty() => id_doc,
+        Some(id_doc) => doc! { "$and": [base_filter, id_doc] },
+    };
+
+    scoped_villages.sort();
+
+    let village_chunks: Vec<Vec<MemberRecordDto>> = stream::iter(scoped_villages)
+        .map(|vid| {
+            let db = state.db.clone();
+            let filter_doc = filter.clone();
+            async move {
+                let col = db.records_collection(&vid);
+                let mut cursor = col.find(filter_doc).sort(doc! { "sl_no": 1 }).await?;
+                let mut chunk = Vec::new();
+                while let Some(doc) = cursor.try_next().await? {
+                    chunk.push(MemberRecordDto::from_doc(doc, custom_schemes));
+                }
+                Ok::<Vec<MemberRecordDto>, AppError>(chunk)
+            }
+        })
+        .buffered(MULTI_VILLAGE_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    let records: Vec<MemberRecordDto> = village_chunks.into_iter().flatten().collect();
 
     Ok((records, scope_slug))
 }
