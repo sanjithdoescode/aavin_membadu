@@ -381,40 +381,57 @@ export function App() {
 
   const recordsAbortRef = useRef<AbortController | null>(null);
   const analyticsAbortRef = useRef<AbortController | null>(null);
+  const loadedSummaryScopeRef = useRef<string | null>(null);
 
-  const refreshRecords = useCallback(async () => {
-    if (!user) return;
-    recordsAbortRef.current?.abort();
-    const controller = new AbortController();
-    recordsAbortRef.current = controller;
-    await Promise.resolve();
-    if (controller.signal.aborted) return;
-    setLoadingRecords(true);
-    try {
-      const res = await fetchRecords(
-        {
-          ...activeFilterParams,
-          sort: sort.key,
-          order: sort.order,
-          page,
-          limit,
-        },
-        controller.signal,
-      );
-      if (controller.signal.aborted) return;
-      setRecords(res.records);
-      setSummary(res.summary);
-      setPagination(res.pagination);
-    } catch (err) {
-      if (isAbortError(err) || controller.signal.aborted) return;
-      showToast(err instanceof Error ? err.message : "Failed to load records");
-    } finally {
-      if (recordsAbortRef.current === controller) {
-        recordsAbortRef.current = null;
-        setLoadingRecords(false);
+  const summaryScopeKey = user
+    ? `${user.username}|${user.role}|${user.society_id ?? ""}|${activeFilterParams.village_id}`
+    : null;
+
+  const refreshRecords = useCallback(
+    async (options?: { forceSummary?: boolean }) => {
+      if (!user) return;
+      if (options?.forceSummary) {
+        loadedSummaryScopeRef.current = null;
       }
-    }
-  }, [activeFilterParams, limit, page, showToast, sort.key, sort.order, user]);
+      recordsAbortRef.current?.abort();
+      const controller = new AbortController();
+      recordsAbortRef.current = controller;
+      await Promise.resolve();
+      if (controller.signal.aborted) return;
+      setLoadingRecords(true);
+      const includeSummary =
+        Boolean(options?.forceSummary) || loadedSummaryScopeRef.current !== summaryScopeKey;
+      try {
+        const res = await fetchRecords(
+          {
+            ...activeFilterParams,
+            sort: sort.key,
+            order: sort.order,
+            page,
+            limit,
+            include_summary: includeSummary,
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
+        setRecords(res.records);
+        if (res.summary !== undefined) {
+          setSummary(res.summary);
+          loadedSummaryScopeRef.current = summaryScopeKey;
+        }
+        setPagination(res.pagination);
+      } catch (err) {
+        if (isAbortError(err) || controller.signal.aborted) return;
+        showToast(err instanceof Error ? err.message : "Failed to load records");
+      } finally {
+        if (recordsAbortRef.current === controller) {
+          recordsAbortRef.current = null;
+          setLoadingRecords(false);
+        }
+      }
+    },
+    [activeFilterParams, limit, page, showToast, sort.key, sort.order, summaryScopeKey, user],
+  );
 
   const refreshAnalytics = useCallback(async () => {
     if (!user) return;
@@ -465,6 +482,7 @@ export function App() {
   }, [refreshAnalytics, user, view]);
 
   const handleLoginSuccess = (token: string, loggedInUser: VillageUser) => {
+    loadedSummaryScopeRef.current = null;
     setAuthSession(token, loggedInUser);
     setUser(loggedInUser);
     setView("records");
@@ -488,6 +506,7 @@ export function App() {
   };
 
   const handleSignOut = () => {
+    loadedSummaryScopeRef.current = null;
     clearAuthSession();
     setUser(null);
     setRecords([]);
@@ -576,7 +595,7 @@ export function App() {
         showToast(`Deleted ${targets.length} records`);
       }
       setSelectedIds((prev) => prev.filter((id) => !targets.some((t) => t.id === id)));
-      await refreshRecords();
+      await refreshRecords({ forceSummary: true });
       if (view === "analytics") await refreshAnalytics();
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Delete failed");
@@ -1141,8 +1160,9 @@ export function App() {
             onSaved={(saved, addAnother) => {
               showToast(`Saved ${saved.member_name} (#${saved.sl_no})`);
               if (addAnother) {
-                void refreshRecords();
+                void refreshRecords({ forceSummary: true });
               } else {
+                loadedSummaryScopeRef.current = null;
                 setView("records");
               }
             }}
@@ -1158,7 +1178,7 @@ export function App() {
             defaultSocietyId={societyFilter}
             onImported={(msg) => {
               showToast(msg);
-              void refreshRecords();
+              void refreshRecords({ forceSummary: true });
             }}
             onBackToRecords={() => setView("records")}
           />
@@ -1173,7 +1193,7 @@ export function App() {
             }}
             onOrgChanged={() => {
               void reloadSchema();
-              void refreshRecords();
+              void refreshRecords({ forceSummary: true });
             }}
             onToast={showToast}
           />
@@ -1182,7 +1202,7 @@ export function App() {
             user={user}
             onSchemesChanged={() => {
               void reloadSchema();
-              void refreshRecords();
+              void refreshRecords({ forceSummary: true });
             }}
             onToast={showToast}
           />
@@ -1537,7 +1557,7 @@ export function App() {
               editingRecord={editingRecord}
               onSaved={(saved, addAnother) => {
                 showToast(editingRecord ? `Updated ${saved.member_name}` : `Added ${saved.member_name} (#${saved.sl_no})`);
-                void refreshRecords();
+                void refreshRecords({ forceSummary: true });
                 if (!addAnother) {
                   setFormDialogOpen(false);
                   setEditingRecord(null);
