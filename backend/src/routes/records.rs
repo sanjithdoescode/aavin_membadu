@@ -41,6 +41,30 @@ use crate::{
 
 tokio::task_local! {
     static VILLAGE_SUMMARY_AGG_COUNT: Cell<usize>;
+    static MULTI_VILLAGE_SORT_METRICS: Cell<MultiVillageSortMetrics>;
+}
+
+/// Metrics recorded during multi-village non-default sorted pagination.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MultiVillageSortMetrics {
+    pub projected_keys_fetched: usize,
+    pub full_docs_hydrated: usize,
+}
+
+/// Runs an async block while counting projected sort-key candidates fetched and
+/// full `MemberRecordDoc` payloads hydrated in multi-village non-default sorts.
+pub async fn with_multi_village_sort_metrics<F, Fut, T>(f: F) -> (T, MultiVillageSortMetrics)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = T>,
+{
+    MULTI_VILLAGE_SORT_METRICS
+        .scope(Cell::new(MultiVillageSortMetrics::default()), async move {
+            let res = f().await;
+            let metrics = MULTI_VILLAGE_SORT_METRICS.with(|c| c.get());
+            (res, metrics)
+        })
+        .await
 }
 
 /// Runs an async block while counting how many times `fetch_village_summary`
@@ -475,37 +499,83 @@ fn build_sort_stages(sort_key: &str, desc: bool) -> Vec<Document> {
     }
 }
 
-fn compare_record_docs(
-    a: &MemberRecordDoc,
-    a_services: usize,
-    b: &MemberRecordDoc,
-    b_services: usize,
-    sort_key: &str,
+fn build_sort_key_projection(sort_key: &str) -> Document {
+    match sort_key {
+        "name" => doc! { "_id": 1, "member_name": 1 },
+        "member_number" => doc! { "_id": 1, "member_number": 1 },
+        "society" => doc! { "_id": 1, "society_name": 1, "sl_no": 1 },
+        "milk" => doc! { "_id": 1, "milk_quantity_liters": 1 },
+        "in_milk" => doc! { "_id": 1, "milch_animals_in_milk": 1 },
+        "dry" => doc! { "_id": 1, "milch_animals_dry": 1 },
+        "services" => doc! { "_id": 1, "services_count": 1 },
+        "updated" => doc! { "_id": 1, "updated_at": 1 },
+        _ => doc! { "_id": 1, "sl_no": 1 },
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectedSortKeyDoc {
+    #[serde(rename = "_id")]
+    id: ObjectId,
+    #[serde(default)]
+    member_name: Option<String>,
+    #[serde(default)]
+    member_number: Option<String>,
+    #[serde(default)]
+    society_name: Option<String>,
+    #[serde(default)]
+    sl_no: Option<i64>,
+    #[serde(default)]
+    milk_quantity_liters: Option<f64>,
+    #[serde(default)]
+    milch_animals_in_milk: Option<u32>,
+    #[serde(default)]
+    milch_animals_dry: Option<u32>,
+    #[serde(default)]
+    services_count: Option<u32>,
+    #[serde(default)]
+    updated_at: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+enum SortKeyValue {
+    Text(String),
+    Society { name_lower: String, sl_no: i64 },
+    Float(f64),
+    U32(u32),
+    DateTime(chrono::DateTime<Utc>),
+}
+
+#[derive(Debug, Clone)]
+struct SortKeyCandidate {
+    id: ObjectId,
+    village_idx: usize,
+    key: SortKeyValue,
+}
+
+fn compare_sort_key_values(
+    a: &SortKeyValue,
+    b: &SortKeyValue,
     desc: bool,
 ) -> std::cmp::Ordering {
-    let ord = match sort_key {
-        "name" => a
-            .member_name
-            .to_lowercase()
-            .cmp(&b.member_name.to_lowercase()),
-        "member_number" => a
-            .member_number
-            .to_lowercase()
-            .cmp(&b.member_number.to_lowercase()),
-        "society" => a
-            .society_name
-            .to_lowercase()
-            .cmp(&b.society_name.to_lowercase())
-            .then(a.sl_no.cmp(&b.sl_no)),
-        "milk" => a
-            .milk_quantity_liters
-            .partial_cmp(&b.milk_quantity_liters)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        "in_milk" => a.milch_animals_in_milk.cmp(&b.milch_animals_in_milk),
-        "dry" => a.milch_animals_dry.cmp(&b.milch_animals_dry),
-        "services" => a_services.cmp(&b_services),
-        "updated" => a.updated_at.cmp(&b.updated_at),
-        _ => a.village_id.cmp(&b.village_id).then(a.sl_no.cmp(&b.sl_no)),
+    let ord = match (a, b) {
+        (SortKeyValue::Text(a), SortKeyValue::Text(b)) => a.cmp(b),
+        (
+            SortKeyValue::Society {
+                name_lower: a_name,
+                sl_no: a_sl,
+            },
+            SortKeyValue::Society {
+                name_lower: b_name,
+                sl_no: b_sl,
+            },
+        ) => a_name.cmp(b_name).then(a_sl.cmp(b_sl)),
+        (SortKeyValue::Float(a), SortKeyValue::Float(b)) => {
+            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+        }
+        (SortKeyValue::U32(a), SortKeyValue::U32(b)) => a.cmp(b),
+        (SortKeyValue::DateTime(a), SortKeyValue::DateTime(b)) => a.cmp(b),
+        _ => std::cmp::Ordering::Equal,
     };
     if desc {
         ord.reverse()
@@ -688,6 +758,134 @@ async fn fetch_village_page_docs(
         docs.push(doc);
     }
     Ok(docs)
+}
+
+async fn fetch_village_sort_keys(
+    db: &Db,
+    village_id: &str,
+    village_idx: usize,
+    filter: &Document,
+    sort_key: &str,
+    desc: bool,
+    limit: usize,
+) -> Result<Vec<SortKeyCandidate>, AppError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let col = db.records_collection(village_id);
+    let sort_stages = build_sort_stages(sort_key, desc);
+    let mut pipeline = Vec::with_capacity(sort_stages.len() + 3);
+
+    if !filter.is_empty() {
+        pipeline.push(doc! { "$match": filter });
+    }
+    pipeline.extend(sort_stages);
+    pipeline.push(doc! { "$limit": limit as i64 });
+    pipeline.push(doc! { "$project": build_sort_key_projection(sort_key) });
+
+    let mut agg = col.aggregate(pipeline);
+    if needs_case_insensitive_collation(sort_key) {
+        agg = agg.collation(case_insensitive_collation());
+    }
+    let mut cursor = agg.with_type::<ProjectedSortKeyDoc>().await?;
+    let mut candidates = Vec::with_capacity(limit.min(1024));
+    while let Some(raw) = cursor.try_next().await? {
+        let key = match sort_key {
+            "name" => SortKeyValue::Text(raw.member_name.unwrap_or_default().to_lowercase()),
+            "member_number" => {
+                SortKeyValue::Text(raw.member_number.unwrap_or_default().to_lowercase())
+            }
+            "society" => SortKeyValue::Society {
+                name_lower: raw.society_name.unwrap_or_default().to_lowercase(),
+                sl_no: raw.sl_no.unwrap_or(0),
+            },
+            "milk" => SortKeyValue::Float(raw.milk_quantity_liters.unwrap_or(0.0)),
+            "in_milk" => SortKeyValue::U32(raw.milch_animals_in_milk.unwrap_or(0)),
+            "dry" => SortKeyValue::U32(raw.milch_animals_dry.unwrap_or(0)),
+            "services" => SortKeyValue::U32(raw.services_count.unwrap_or(0)),
+            "updated" => {
+                SortKeyValue::DateTime(raw.updated_at.unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH))
+            }
+            _ => SortKeyValue::U32(0),
+        };
+        candidates.push(SortKeyCandidate {
+            id: raw.id,
+            village_idx,
+            key,
+        });
+    }
+    let fetched = candidates.len();
+    let _ = MULTI_VILLAGE_SORT_METRICS.try_with(|m| {
+        let mut cur = m.get();
+        cur.projected_keys_fetched += fetched;
+        m.set(cur);
+    });
+    Ok(candidates)
+}
+
+async fn hydrate_village_docs(
+    db: &Db,
+    village_id: &str,
+    ids: Vec<ObjectId>,
+) -> Result<Vec<MemberRecordDoc>, AppError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expected = ids.len();
+    let col = db.records_collection(village_id);
+    let mut cursor = col.find(doc! { "_id": { "$in": ids } }).await?;
+    let mut docs = Vec::with_capacity(expected);
+    while let Some(doc) = cursor.try_next().await? {
+        docs.push(doc);
+    }
+    let hydrated = docs.len();
+    let _ = MULTI_VILLAGE_SORT_METRICS.try_with(|m| {
+        let mut cur = m.get();
+        cur.full_docs_hydrated += hydrated;
+        m.set(cur);
+    });
+    Ok(docs)
+}
+
+/// Hydrates full `MemberRecordDoc` records for an ordered list of `(village_id, _id)` winners.
+/// Queries are grouped by village, bounded by `MULTI_VILLAGE_CONCURRENCY`, reassembled in the
+/// input order, and resilient to records deleted between the sort-key phase and hydration.
+pub async fn hydrate_ordered_records(
+    db: &Db,
+    winners: &[(String, ObjectId)],
+) -> Result<Vec<MemberRecordDoc>, AppError> {
+    if winners.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids_by_village: HashMap<String, Vec<ObjectId>> = HashMap::new();
+    for (vid, oid) in winners {
+        ids_by_village.entry(vid.clone()).or_default().push(*oid);
+    }
+
+    let village_batches: Vec<(String, Vec<MemberRecordDoc>)> = stream::iter(ids_by_village)
+        .map(|(vid, ids)| {
+            let db = db.clone();
+            async move {
+                let docs = hydrate_village_docs(&db, &vid, ids).await?;
+                Ok::<(String, Vec<MemberRecordDoc>), AppError>((vid, docs))
+            }
+        })
+        .buffer_unordered(MULTI_VILLAGE_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    let mut hydrated_map: HashMap<(String, ObjectId), MemberRecordDoc> =
+        HashMap::with_capacity(winners.len());
+    for (vid, docs) in village_batches {
+        for doc in docs {
+            hydrated_map.insert((vid.clone(), doc.id), doc);
+        }
+    }
+
+    Ok(winners
+        .iter()
+        .filter_map(|(vid, oid)| hydrated_map.remove(&(vid.clone(), *oid)))
+        .collect())
 }
 
 fn finalize_summary(
@@ -1043,47 +1241,66 @@ pub async fn list_records(
         fetched.sort_by_key(|(idx, _)| *idx);
         fetched.into_iter().flat_map(|(_, docs)| docs).collect()
     } else {
-        // Non-default sort across villages: fetch bounded top (offset + limit) sorted candidates per village.
-        let per_village_cap = offset + limit;
-        let non_empty_villages: Vec<(String, usize)> = ordered_villages
+        // Non-default sort across villages: two-phase projected sort-key merge + bounded hydration.
+        let per_village_cap = offset.saturating_add(limit);
+        let non_empty_villages: Vec<(usize, String, usize)> = ordered_villages
             .into_iter()
             .filter_map(|vid| {
                 let v_count = counts_by_village.get(&vid).copied().unwrap_or(0);
                 (v_count > 0).then_some((vid, per_village_cap.min(v_count)))
             })
+            .enumerate()
+            .map(|(village_idx, (vid, cap))| (village_idx, vid, cap))
             .collect();
 
-        let candidate_batches: Vec<Vec<MemberRecordDoc>> = stream::iter(non_empty_villages)
-            .map(|(vid, cap)| {
-                let db = state.db.clone();
-                let filter_m = full_filter.clone();
-                async move {
-                    fetch_village_page_docs(&db, &vid, &filter_m, sort_key, desc, 0, cap).await
-                }
-            })
-            .buffer_unordered(MULTI_VILLAGE_CONCURRENCY)
-            .try_collect()
-            .await?;
-
-        let mut candidates: Vec<(MemberRecordDoc, usize)> = candidate_batches
-            .into_iter()
-            .flatten()
-            .map(|doc| {
-                let svc_cnt = doc.services_count as usize;
-                (doc, svc_cnt)
-            })
+        let village_ids: Vec<String> = non_empty_villages
+            .iter()
+            .map(|(_, vid, _)| vid.clone())
             .collect();
 
-        candidates.sort_by(|(a_doc, a_svc), (b_doc, b_svc)| {
-            compare_record_docs(a_doc, *a_svc, b_doc, *b_svc, sort_key, desc)
-        });
+        // Phase 2a: fetch only (_id, precomputed sort key) per non-empty village.
+        let mut candidate_batches: Vec<(usize, Vec<SortKeyCandidate>)> =
+            stream::iter(non_empty_villages)
+                .map(|(village_idx, vid, cap)| {
+                    let db = state.db.clone();
+                    let filter_m = full_filter.clone();
+                    async move {
+                        let keys = fetch_village_sort_keys(
+                            &db,
+                            &vid,
+                            village_idx,
+                            &filter_m,
+                            sort_key,
+                            desc,
+                            cap,
+                        )
+                        .await?;
+                        Ok::<(usize, Vec<SortKeyCandidate>), AppError>((village_idx, keys))
+                    }
+                })
+                .buffer_unordered(MULTI_VILLAGE_CONCURRENCY)
+                .try_collect()
+                .await?;
 
-        candidates
+        candidate_batches.sort_by_key(|(village_idx, _)| *village_idx);
+
+        let total_candidates: usize = candidate_batches.iter().map(|(_, b)| b.len()).sum();
+        let mut candidates: Vec<SortKeyCandidate> = Vec::with_capacity(total_candidates);
+        for (_, batch) in candidate_batches {
+            candidates.extend(batch);
+        }
+
+        candidates.sort_by(|a, b| compare_sort_key_values(&a.key, &b.key, desc));
+
+        let winners: Vec<(String, ObjectId)> = candidates
             .into_iter()
             .skip(offset)
             .take(limit)
-            .map(|(doc, _)| doc)
-            .collect()
+            .map(|c| (village_ids[c.village_idx].clone(), c.id))
+            .collect();
+
+        // Phase 2b: hydrate only the winning <= limit full documents, grouped by village.
+        hydrate_ordered_records(&state.db, &winners).await?
     };
 
     let records = page_docs
@@ -2956,5 +3173,83 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
         assert_eq!(plan.to_insert[0].member_name, "Second Dup");
         assert_eq!(plan.to_insert[0].sl_no, 6);
         assert_eq!(plan.to_insert[0].milk_quantity_liters, 20.0);
+    }
+
+    #[test]
+    fn build_sort_key_projection_only_projects_id_and_sort_fields() {
+        let expected: [(&str, &[&str]); 8] = [
+            ("name", &["_id", "member_name"]),
+            ("member_number", &["_id", "member_number"]),
+            ("society", &["_id", "society_name", "sl_no"]),
+            ("milk", &["_id", "milk_quantity_liters"]),
+            ("in_milk", &["_id", "milch_animals_in_milk"]),
+            ("dry", &["_id", "milch_animals_dry"]),
+            ("services", &["_id", "services_count"]),
+            ("updated", &["_id", "updated_at"]),
+        ];
+
+        for (sort_key, fields) in expected {
+            let proj = build_sort_key_projection(sort_key);
+            assert_eq!(
+                proj.len(),
+                fields.len(),
+                "projection for {sort_key} should only contain {fields:?}, got {proj:?}"
+            );
+            for field in fields {
+                assert_eq!(proj.get_i32(*field).ok(), Some(1));
+            }
+            assert!(!proj.contains_key("services"));
+            assert!(!proj.contains_key("remarks"));
+        }
+    }
+
+    #[test]
+    fn compare_sort_key_values_matches_ordering_and_tie_breaking_for_all_keys() {
+        use std::cmp::Ordering;
+
+        // Precomputed lowercase strings (case-insensitive)
+        let text_a = SortKeyValue::Text("anitha".to_string());
+        let text_b = SortKeyValue::Text("balamurugan".to_string());
+        assert_eq!(compare_sort_key_values(&text_a, &text_b, false), Ordering::Less);
+        assert_eq!(compare_sort_key_values(&text_a, &text_b, true), Ordering::Greater);
+        assert_eq!(compare_sort_key_values(&text_a, &text_a, false), Ordering::Equal);
+
+        // Society tie-breaks by sl_no (and reverses both in desc)
+        let soc_1 = SortKeyValue::Society {
+            name_lower: "alpha society".to_string(),
+            sl_no: 2,
+        };
+        let soc_2 = SortKeyValue::Society {
+            name_lower: "alpha society".to_string(),
+            sl_no: 10,
+        };
+        let soc_3 = SortKeyValue::Society {
+            name_lower: "beta society".to_string(),
+            sl_no: 1,
+        };
+        assert_eq!(compare_sort_key_values(&soc_1, &soc_2, false), Ordering::Less);
+        assert_eq!(compare_sort_key_values(&soc_1, &soc_2, true), Ordering::Greater);
+        assert_eq!(compare_sort_key_values(&soc_2, &soc_3, false), Ordering::Less);
+        assert_eq!(compare_sort_key_values(&soc_2, &soc_3, true), Ordering::Greater);
+
+        // Float (milk) including NaN safety
+        let f1 = SortKeyValue::Float(12.5);
+        let f2 = SortKeyValue::Float(25.0);
+        let f_nan = SortKeyValue::Float(f64::NAN);
+        assert_eq!(compare_sort_key_values(&f1, &f2, false), Ordering::Less);
+        assert_eq!(compare_sort_key_values(&f1, &f2, true), Ordering::Greater);
+        assert_eq!(compare_sort_key_values(&f1, &f_nan, false), Ordering::Equal);
+
+        // U32 (in_milk, dry, services)
+        let u1 = SortKeyValue::U32(1);
+        let u2 = SortKeyValue::U32(5);
+        assert_eq!(compare_sort_key_values(&u1, &u2, false), Ordering::Less);
+        assert_eq!(compare_sort_key_values(&u1, &u2, true), Ordering::Greater);
+
+        // DateTime (updated)
+        let t1 = SortKeyValue::DateTime(chrono::DateTime::<Utc>::UNIX_EPOCH);
+        let t2 = SortKeyValue::DateTime(Utc::now());
+        assert_eq!(compare_sort_key_values(&t1, &t2, false), Ordering::Less);
+        assert_eq!(compare_sort_key_values(&t1, &t2, true), Ordering::Greater);
     }
 }
