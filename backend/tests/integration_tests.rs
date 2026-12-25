@@ -2596,7 +2596,7 @@ async fn test_records_include_summary_skips_aggregation_and_preserves_pagination
         }
 
         // 5. Village user authorization scope is still enforced when include_summary=false
-        let (vil_token, _) = login_as(&ctx.app, "thirumangalam", "Aavin@2026").await;
+        let (vil_token, _) = login_as(&ctx.app, "thirumanagalam", "Aavin@Thm2026").await;
         let ((st_forb, _, _), agg_forb) =
             aavin_membadu_backend::routes::records::with_village_summary_counter(|| {
                 send_json(
