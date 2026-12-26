@@ -10,10 +10,10 @@ use mongodb::{
 use crate::{
     error::AppError,
     models::{
-        BmcDoc, CustomSchemeDoc, DistrictDoc, MemberRecordDoc, MilkSocietyDoc, UnionDoc,
-        VillageDoc, VillageUserDoc,
+        extract_search_tokens_from_parts, BmcDoc, CustomSchemeDoc, DistrictDoc, MemberRecordDoc,
+        MilkSocietyDoc, UnionDoc, VillageDoc, VillageUserDoc,
     },
-    routes::records::services_count_expr,
+    routes::records::{received_services_expr, services_count_expr},
     schema::VILLAGES,
 };
 
@@ -50,6 +50,8 @@ impl Db {
         let db = Self { client, database };
         db.ensure_indexes().await?;
         db.backfill_services_count().await?;
+        db.backfill_received_services().await?;
+        db.backfill_search_tokens().await?;
         Ok(db)
     }
 
@@ -168,7 +170,63 @@ impl Db {
         )
         .await?;
 
-        // Case-insensitive collation indexes for string sorts
+        // Materialized received_services and search_tokens multikey indexes (default collation)
+        col.create_index(
+            IndexModel::builder()
+                .keys(doc! { "received_services": 1 })
+                .build(),
+        )
+        .await?;
+        col.create_index(
+            IndexModel::builder()
+                .keys(doc! { "society_id": 1, "received_services": 1 })
+                .build(),
+        )
+        .await?;
+        col.create_index(
+            IndexModel::builder()
+                .keys(doc! { "search_tokens": 1 })
+                .build(),
+        )
+        .await?;
+
+        // Case-insensitive collation indexes for string sorts and collated filtered queries
+        col.create_index(
+            IndexModel::builder()
+                .keys(doc! { "received_services": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("received_services_1_ci".to_string())
+                        .collation(ci_collation.clone())
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+        col.create_index(
+            IndexModel::builder()
+                .keys(doc! { "society_id": 1, "received_services": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("society_id_1_received_services_1_ci".to_string())
+                        .collation(ci_collation.clone())
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+        col.create_index(
+            IndexModel::builder()
+                .keys(doc! { "search_tokens": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("search_tokens_1_ci".to_string())
+                        .collation(ci_collation.clone())
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
         col.create_index(
             IndexModel::builder()
                 .keys(doc! { "member_name": 1 })
@@ -236,6 +294,116 @@ impl Db {
                     "Backfilled missing services_count on legacy member records"
                 );
                 total_modified += res.modified_count;
+            }
+        }
+        Ok(total_modified)
+    }
+
+    /// Idempotently backfills `received_services` on any existing documents where the field
+    /// is missing or null across all static and dynamically created village collections.
+    pub async fn backfill_received_services(&self) -> Result<u64, AppError> {
+        let village_ids = self.all_village_ids().await?;
+        let filter = doc! {
+            "$or": [
+                { "received_services": { "$exists": false } },
+                { "received_services": Bson::Null },
+            ]
+        };
+        let update_pipeline = vec![doc! {
+            "$set": {
+                "received_services": received_services_expr(),
+            }
+        }];
+
+        let mut total_modified = 0_u64;
+        for vid in village_ids {
+            let col = self.database.collection::<Document>(&format!("records_{vid}"));
+            let res = col.update_many(filter.clone(), update_pipeline.clone()).await?;
+            if res.modified_count > 0 {
+                tracing::info!(
+                    village_id = %vid,
+                    modified = res.modified_count,
+                    "Backfilled missing received_services on legacy member records"
+                );
+                total_modified += res.modified_count;
+            }
+        }
+        Ok(total_modified)
+    }
+
+    /// Idempotently backfills `search_tokens` on any existing documents where the field
+    /// is missing or null across all static and dynamically created village collections.
+    pub async fn backfill_search_tokens(&self) -> Result<u64, AppError> {
+        let village_ids = self.all_village_ids().await?;
+        let filter = doc! {
+            "$or": [
+                { "search_tokens": { "$exists": false } },
+                { "search_tokens": Bson::Null },
+            ]
+        };
+
+        let mut total_modified = 0_u64;
+        for vid in village_ids {
+            let col = self.database.collection::<Document>(&format!("records_{vid}"));
+            let mut cursor = col.find(filter.clone()).await?;
+            let mut village_modified = 0_u64;
+            while let Some(raw) = cursor.try_next().await? {
+                let Some(oid) = raw.get("_id").cloned() else {
+                    continue;
+                };
+                let member_name = raw.get_str("member_name").unwrap_or("");
+                let member_number = raw.get_str("member_number").unwrap_or("");
+                let society_name = raw.get_str("society_name").unwrap_or("");
+                let society_code = raw.get_str("society_code").unwrap_or("");
+                let village_id = raw.get_str("village_id").unwrap_or(vid.as_str());
+                let sl_no = match raw.get("sl_no") {
+                    Some(Bson::Int64(v)) => *v,
+                    Some(Bson::Int32(v)) => i64::from(*v),
+                    Some(Bson::Double(v)) => *v as i64,
+                    _ => 0,
+                };
+                let source_sheet = raw.get_str("source_sheet").unwrap_or("");
+                let remarks = raw.get_str("remarks").ok();
+
+                let mut service_details: Vec<&str> = Vec::new();
+                if let Ok(svc_doc) = raw.get_document("services") {
+                    for (_, val) in svc_doc {
+                        if let Bson::Document(entry) = val
+                            && let Ok(detail) = entry.get_str("detail")
+                            && !detail.trim().is_empty()
+                        {
+                            service_details.push(detail);
+                        }
+                    }
+                }
+
+                let tokens = extract_search_tokens_from_parts(
+                    member_name,
+                    member_number,
+                    society_name,
+                    society_code,
+                    village_id,
+                    sl_no,
+                    source_sheet,
+                    remarks,
+                    service_details,
+                );
+
+                let res = col
+                    .update_one(
+                        doc! { "_id": oid },
+                        doc! { "$set": { "search_tokens": tokens } },
+                    )
+                    .await?;
+                village_modified += res.modified_count;
+            }
+            if village_modified > 0 {
+                tracing::info!(
+                    village_id = %vid,
+                    modified = village_modified,
+                    "Backfilled missing search_tokens on legacy member records"
+                );
+                total_modified += village_modified;
             }
         }
         Ok(total_modified)

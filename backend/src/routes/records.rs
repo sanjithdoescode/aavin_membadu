@@ -31,10 +31,10 @@ use crate::{
     db::{case_insensitive_collation, Db},
     error::AppError,
     models::{
-        count_received_services, normalize_services_sparse, BulkDeleteRequest,
-        CustomSchemeDoc, ImportCommitResponse, ImportPreviewResponse, ImportRowCandidate,
-        MatchedColumnInfo, MemberRecordDoc, MemberRecordDto, MilkSocietyDoc, PaginationMeta,
-        ServiceEntry, UpsertMemberRequest,
+        extract_query_search_tokens, normalize_services_sparse, BulkDeleteRequest, CustomSchemeDoc,
+        ImportCommitResponse, ImportPreviewResponse, ImportRowCandidate, MatchedColumnInfo,
+        MemberRecordDoc, MemberRecordDto, MilkSocietyDoc, PaginationMeta, ServiceEntry,
+        UpsertMemberRequest,
     },
     pdf::build_records_pdf,
     schema::{
@@ -370,51 +370,39 @@ pub(crate) fn services_count_expr() -> Document {
     }
 }
 
-pub(crate) fn is_safe_dot_key(key: &str) -> bool {
-    !key.is_empty() && !key.contains('.') && !key.starts_with('$')
-}
-
-fn service_received_filter(key: &str) -> Document {
-    if is_safe_dot_key(key) {
-        let rec_path = format!("services.{key}.received");
-        let detail_path = format!("services.{key}.detail");
-        doc! {
-            "$or": [
-                { rec_path: true },
-                { detail_path: { "$type": "string", "$regex": "\\S" } }
-            ]
-        }
-    } else {
-        doc! {
-            "$expr": {
-                "$let": {
-                    "vars": {
-                        "entry": {
-                            "$getField": {
-                                "field": { "$literal": key },
-                                "input": { "$ifNull": ["$services", {}] }
-                            }
-                        }
-                    },
-                    "in": {
+/// MongoDB aggregation expression matching `extract_received_services` / `normalize_services_sparse`.
+pub(crate) fn received_services_expr() -> Document {
+    doc! {
+        "$map": {
+            "input": {
+                "$filter": {
+                    "input": { "$objectToArray": { "$ifNull": ["$services", {}] } },
+                    "as": "s",
+                    "cond": {
                         "$or": [
-                            { "$eq": ["$$entry.received", true] },
+                            { "$eq": ["$$s.v.received", true] },
                             {
                                 "$and": [
-                                    { "$eq": [{ "$type": "$$entry.detail" }, "string"] },
-                                    { "$ne": [{ "$trim": { "input": "$$entry.detail" } }, ""] }
+                                    { "$eq": [{ "$type": "$$s.v.detail" }, "string"] },
+                                    { "$ne": [{ "$trim": { "input": "$$s.v.detail" } }, ""] }
                                 ]
                             }
                         ]
                     }
                 }
-            }
+            },
+            "as": "s",
+            "in": "$$s.k"
         }
     }
 }
 
+pub(crate) fn is_safe_dot_key(key: &str) -> bool {
+    !key.is_empty() && !key.contains('.') && !key.starts_with('$')
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_record_filter_doc(
+pub fn build_record_filter_doc(
     custom_schemes: &[CustomSchemeDoc],
     society_filter: Option<&str>,
     tab: Option<&str>,
@@ -437,7 +425,7 @@ fn build_record_filter_doc(
     }
 
     if let Some(svc) = service.filter(|s| !s.is_empty() && *s != "all") {
-        conditions.push(service_received_filter(svc));
+        conditions.push(doc! { "received_services": svc });
     }
 
     if let Some(cat) = category.filter(|s| !s.is_empty() && *s != "all") {
@@ -447,16 +435,16 @@ fn build_record_filter_doc(
             .map(|c| c.key)
             .collect();
         for cs in custom_schemes {
-            if cs.category == cat {
+            if cs.category == cat && !keys.contains(&cs.key.as_str()) {
                 keys.push(cs.key.as_str());
             }
         }
         if keys.is_empty() {
             conditions.push(doc! { "_id": { "$exists": false } });
+        } else if keys.len() == 1 {
+            conditions.push(doc! { "received_services": keys[0] });
         } else {
-            let or_clauses: Vec<Document> =
-                keys.into_iter().map(service_received_filter).collect();
-            conditions.push(doc! { "$or": or_clauses });
+            conditions.push(doc! { "received_services": { "$in": keys } });
         }
     }
 
@@ -465,6 +453,13 @@ fn build_record_filter_doc(
     }
 
     if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        let query_tokens = extract_query_search_tokens(q);
+        match query_tokens.len() {
+            0 => {}
+            1 => conditions.push(doc! { "search_tokens": &query_tokens[0] }),
+            _ => conditions.push(doc! { "search_tokens": { "$all": query_tokens } }),
+        }
+
         let escaped = escape_regex(q);
         conditions.push(doc! {
             "$or": [
@@ -1476,8 +1471,7 @@ pub async fn create_record(
 
     let now = Utc::now();
     let services = normalize_services_sparse(payload.services);
-    let services_count = count_received_services(&services) as u32;
-    let doc = MemberRecordDoc {
+    let mut doc = MemberRecordDoc {
         id: ObjectId::new(),
         village_id: target_village_id,
         society_id: society.society_id,
@@ -1489,7 +1483,9 @@ pub async fn create_record(
         milk_quantity_liters: (payload.milk_quantity_liters * 100.0).round() / 100.0,
         milch_animals_in_milk: payload.milch_animals_in_milk,
         milch_animals_dry: payload.milch_animals_dry,
-        services_count,
+        services_count: 0,
+        received_services: Vec::new(),
+        search_tokens: Vec::new(),
         services,
         source_sheet: payload
             .source_sheet
@@ -1504,6 +1500,7 @@ pub async fn create_record(
         created_at: now,
         updated_at: now,
     };
+    doc.refresh_materialized_fields();
 
     col.insert_one(&doc).await?;
     Ok((
@@ -1550,8 +1547,7 @@ pub async fn update_record(
     }
 
     let services = normalize_services_sparse(payload.services);
-    let services_count = count_received_services(&services) as u32;
-    let updated = MemberRecordDoc {
+    let mut updated = MemberRecordDoc {
         id: existing.id,
         village_id: existing.village_id,
         society_id: society.society_id,
@@ -1563,7 +1559,9 @@ pub async fn update_record(
         milk_quantity_liters: (payload.milk_quantity_liters * 100.0).round() / 100.0,
         milch_animals_in_milk: payload.milch_animals_in_milk,
         milch_animals_dry: payload.milch_animals_dry,
-        services_count,
+        services_count: 0,
+        received_services: Vec::new(),
+        search_tokens: Vec::new(),
         services,
         source_sheet: payload
             .source_sheet
@@ -1578,6 +1576,7 @@ pub async fn update_record(
         created_at: existing.created_at,
         updated_at: Utc::now(),
     };
+    updated.refresh_materialized_fields();
 
     col.replace_one(doc! { "_id": oid }, &updated).await?;
     Ok(Json(MemberRecordDto::from_doc(updated, &[])))
@@ -2243,8 +2242,7 @@ fn stage_import_commit_rows(
             }
 
             let services = normalize_services_sparse(Some(row.services));
-            let services_count = count_received_services(&services) as u32;
-            let updated_doc = MemberRecordDoc {
+            let mut updated_doc = MemberRecordDoc {
                 id: prev.id,
                 village_id: prev.village_id.clone(),
                 society_id: resolved_soc.society_id.clone(),
@@ -2256,7 +2254,9 @@ fn stage_import_commit_rows(
                 milk_quantity_liters: (row.milk_quantity_liters * 100.0).round() / 100.0,
                 milch_animals_in_milk: row.milch_animals_in_milk,
                 milch_animals_dry: row.milch_animals_dry,
-                services_count,
+                services_count: 0,
+                received_services: Vec::new(),
+                search_tokens: Vec::new(),
                 services,
                 source_sheet: row.sheet_name,
                 remarks: prev.remarks.clone(),
@@ -2264,6 +2264,7 @@ fn stage_import_commit_rows(
                 created_at: prev.created_at,
                 updated_at: now,
             };
+            updated_doc.refresh_materialized_fields();
             match entry {
                 StagedImportRecord::Insert(doc) => *doc = updated_doc,
                 StagedImportRecord::ExistingUnchanged(_) | StagedImportRecord::Replace(_) => {
@@ -2273,8 +2274,7 @@ fn stage_import_commit_rows(
             updated += 1;
         } else {
             let services = normalize_services_sparse(Some(row.services));
-            let services_count = count_received_services(&services) as u32;
-            let new_doc = MemberRecordDoc {
+            let mut new_doc = MemberRecordDoc {
                 id: ObjectId::new(),
                 village_id: target_village.to_string(),
                 society_id: resolved_soc.society_id.clone(),
@@ -2286,7 +2286,9 @@ fn stage_import_commit_rows(
                 milk_quantity_liters: (row.milk_quantity_liters * 100.0).round() / 100.0,
                 milch_animals_in_milk: row.milch_animals_in_milk,
                 milch_animals_dry: row.milch_animals_dry,
-                services_count,
+                services_count: 0,
+                received_services: Vec::new(),
+                search_tokens: Vec::new(),
                 services,
                 source_sheet: row.sheet_name,
                 remarks: None,
@@ -2294,6 +2296,7 @@ fn stage_import_commit_rows(
                 created_at: now,
                 updated_at: now,
             };
+            new_doc.refresh_materialized_fields();
             staged.insert(member_number, StagedImportRecord::Insert(new_doc));
             inserted += 1;
         }
@@ -2829,6 +2832,7 @@ pub async fn export_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::count_received_services;
 
     #[test]
     fn service_cell_parsing_handles_booleans_and_details() {
@@ -3122,6 +3126,89 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
         let json_str = serde_json::to_string(&filter).unwrap();
         assert!(!json_str.contains("$objectToArray"));
         assert!(!json_str.contains("$expr"));
+    }
+
+    #[test]
+    fn service_and_category_filters_use_direct_received_services_without_regex_or_expr() {
+        // Built-in service key
+        let svc_filter = build_record_filter_doc(
+            &[],
+            None,
+            None,
+            Some("kcc_loan"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(svc_filter, doc! { "received_services": "kcc_loan" });
+
+        // Special custom key with leading '$' and dots
+        let special_filter = build_record_filter_doc(
+            &[],
+            None,
+            None,
+            Some("$custom.scheme.v1"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(special_filter, doc! { "received_services": "$custom.scheme.v1" });
+        let special_json = serde_json::to_string(&special_filter).unwrap();
+        assert!(!special_json.contains("$regex"));
+        assert!(!special_json.contains("$expr"));
+
+        // Category filter with custom scheme included
+        let custom = CustomSchemeDoc {
+            id: ObjectId::new(),
+            key: "$loan.bonus".to_string(),
+            code: "LB-1".to_string(),
+            label: "Loan Bonus".to_string(),
+            tamil_label: String::new(),
+            category: "Loans & Financial".to_string(),
+            description: String::new(),
+            effective_from: String::new(),
+            active: true,
+            created_by: "admin".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let cat_filter = build_record_filter_doc(
+            std::slice::from_ref(&custom),
+            None,
+            None,
+            None,
+            Some("Loans & Financial"),
+            None,
+            None,
+        );
+        let in_arr = cat_filter
+            .get_document("received_services")
+            .unwrap()
+            .get_array("$in")
+            .unwrap();
+        assert!(in_arr.iter().any(|b| b.as_str() == Some("kcc_loan")));
+        assert!(in_arr.iter().any(|b| b.as_str() == Some("$loan.bonus")));
+        let cat_json = serde_json::to_string(&cat_filter).unwrap();
+        assert!(!cat_json.contains("$regex"));
+        assert!(!cat_json.contains("$expr"));
+        assert!(!cat_json.contains("$or"));
+
+        // Search filter combines search_tokens index pre-filter with 9-branch verification
+        let search_filter = build_record_filter_doc(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Murugan 1001"),
+        );
+        let and_clauses = search_filter.get_array("$and").unwrap();
+        assert_eq!(and_clauses.len(), 2);
+        let token_clause = and_clauses[0].as_document().unwrap();
+        assert!(token_clause.contains_key("search_tokens"));
+        let verify_clause = and_clauses[1].as_document().unwrap();
+        assert!(verify_clause.contains_key("$or"));
     }
 
     #[test]
