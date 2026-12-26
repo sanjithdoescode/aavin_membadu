@@ -31,6 +31,7 @@ fn admin_seed_password() -> String {
 struct TestCtx {
     app: Router,
     db: aavin_membadu_backend::db::Db,
+    state: std::sync::Arc<aavin_membadu_backend::AppState>,
 }
 
 async fn with_test_app<F, Fut>(login_max_attempts: u32, f: F)
@@ -63,6 +64,7 @@ where
     let res = AssertUnwindSafe(f(TestCtx {
         app,
         db: state.db.clone(),
+        state: state.clone(),
     }))
     .catch_unwind()
     .await;
@@ -4150,3 +4152,669 @@ async fn test_multi_village_deep_page_hydration_bound_and_concurrent_delete() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_societies_in_pushdown_uses_village_id_index_and_caches() {
+    use aavin_membadu_backend::{
+        cache::with_cache_query_metrics,
+        routes::records::load_societies_for_villages,
+    };
+    use mongodb::bson::doc;
+
+    with_test_app(10, |ctx| async move {
+        // 1. Verify MongoDB explain("executionStats") uses IXSCAN on village_id_1 for $in query
+        let explain = ctx
+            .db
+            .database
+            .run_command(doc! {
+                "explain": {
+                    "find": "milk_societies",
+                    "filter": { "village_id": { "$in": ["melur", "thirumanagalam"] } }
+                },
+                "verbosity": "executionStats"
+            })
+            .await
+            .expect("explain milk_societies $in query");
+        let explain_str = explain.to_string();
+        assert!(
+            explain_str.contains("IXSCAN") && explain_str.contains("village_id_1"),
+            "expected IXSCAN on village_id_1, got: {explain_str}"
+        );
+        assert!(
+            !explain_str.contains("COLLSCAN"),
+            "unexpected COLLSCAN in milk_societies $in query: {explain_str}"
+        );
+
+        // 2. Empty village list returns empty with 0 DB queries
+        ctx.state.cache.invalidate_all();
+        let (empty_res, empty_metrics) =
+            with_cache_query_metrics(|| load_societies_for_villages(&ctx.state, &[])).await;
+        assert!(empty_res.unwrap().is_empty());
+        assert_eq!(empty_metrics.milk_societies_db_queries, 0);
+
+        // 3. Cold query hits MongoDB once and returns sorted (village_id, code)
+        let target_villages = vec!["thirumanagalam".to_string(), "melur".to_string()];
+        let (cold_res, cold_metrics) = with_cache_query_metrics(|| {
+            load_societies_for_villages(&ctx.state, &target_villages)
+        })
+        .await;
+        let cold_societies = cold_res.unwrap();
+        assert!(!cold_societies.is_empty());
+        assert_eq!(cold_metrics.milk_societies_db_queries, 1);
+        assert!(
+            cold_societies
+                .iter()
+                .all(|s| s.village_id == "melur" || s.village_id == "thirumanagalam")
+        );
+        let mut expected_sorted = cold_societies.clone();
+        expected_sorted.sort_by(|a, b| a.village_id.cmp(&b.village_id).then(a.code.cmp(&b.code)));
+        let actual_keys: Vec<_> = cold_societies
+            .iter()
+            .map(|s| (s.village_id.as_str(), s.code.as_str()))
+            .collect();
+        let expected_keys: Vec<_> = expected_sorted
+            .iter()
+            .map(|s| (s.village_id.as_str(), s.code.as_str()))
+            .collect();
+        assert_eq!(actual_keys, expected_keys);
+
+        // 4. Warm query for same villages or subset executes 0 DB queries
+        let subset = vec!["melur".to_string()];
+        let (warm_res, warm_metrics) = with_cache_query_metrics(|| {
+            load_societies_for_villages(&ctx.state, &subset)
+        })
+        .await;
+        assert!(!warm_res.unwrap().is_empty());
+        assert_eq!(warm_metrics.milk_societies_db_queries, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_records_crud_and_list_skip_unused_schemes_and_use_warm_cache() {
+    use aavin_membadu_backend::cache::with_cache_query_metrics;
+
+    with_test_app(10, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // Cold create_record must NOT query custom_schemes
+        ctx.state.cache.invalidate_all();
+        let ((st_create, _, created), create_cold_metrics) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::POST,
+                "/api/records",
+                Some(&admin_token),
+                Some(json!({
+                    "village_id": "melur",
+                    "sl_no": 9001,
+                    "member_number": "CACHE-TEST-001",
+                    "member_name": "Cache Test Member",
+                    "milk_quantity_liters": 42.5,
+                    "milch_animals_in_milk": 2,
+                    "milch_animals_dry": 1,
+                    "services": {}
+                })),
+            )
+        })
+        .await;
+        assert_eq!(st_create, StatusCode::CREATED);
+        assert_eq!(
+            create_cold_metrics.custom_schemes_db_queries, 0,
+            "cold create_record must not query custom_schemes"
+        );
+        let record_id = created["id"].as_str().unwrap().to_string();
+
+        let record_get_uri = format!("/api/records/{record_id}?village_id=melur");
+        let record_put_uri = format!("/api/records/{record_id}");
+
+        // Cold get_record must NOT query custom_schemes
+        ctx.state.cache.invalidate_all();
+        let ((st_get, _, _), get_cold_metrics) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                &record_get_uri,
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_get, StatusCode::OK);
+        assert_eq!(
+            get_cold_metrics.custom_schemes_db_queries, 0,
+            "cold get_record must not query custom_schemes"
+        );
+
+        // Cold update_record must NOT query custom_schemes
+        ctx.state.cache.invalidate_all();
+        let ((st_upd, _, _), upd_cold_metrics) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::PUT,
+                &record_put_uri,
+                Some(&admin_token),
+                Some(json!({
+                    "village_id": "melur",
+                    "sl_no": 9001,
+                    "member_number": "CACHE-TEST-001",
+                    "member_name": "Cache Test Member Updated",
+                    "milk_quantity_liters": 50.0,
+                    "milch_animals_in_milk": 3,
+                    "milch_animals_dry": 0,
+                    "services": {}
+                })),
+            )
+        })
+        .await;
+        assert_eq!(st_upd, StatusCode::OK);
+        assert_eq!(
+            upd_cold_metrics.custom_schemes_db_queries, 0,
+            "cold update_record must not query custom_schemes"
+        );
+
+        // Cold list_records without category and with category=all must NOT query custom_schemes
+        ctx.state.cache.invalidate_all();
+        let ((st_list1, _, _), list_no_cat_metrics) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/records?village_id=melur",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_list1, StatusCode::OK);
+        assert_eq!(list_no_cat_metrics.custom_schemes_db_queries, 0);
+
+        ctx.state.cache.invalidate_all();
+        let ((st_list2, _, _), list_all_cat_metrics) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/records?village_id=melur&category=all",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_list2, StatusCode::OK);
+        assert_eq!(list_all_cat_metrics.custom_schemes_db_queries, 0);
+
+        // Cold list_records with specific category queries custom_schemes once, then 0 on warm cache
+        ctx.state.cache.invalidate_all();
+        let ((st_list_cat, _, _), list_cat_cold) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/records?village_id=melur&category=Veterinary",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_list_cat, StatusCode::OK);
+        assert_eq!(list_cat_cold.custom_schemes_db_queries, 1);
+
+        // Steady-state warm calls across list, get, create, update execute ZERO auth/metadata queries
+        let ((st_warm_list, _, _), warm_list) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/records?village_id=melur&category=Veterinary",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_warm_list, StatusCode::OK);
+        assert_eq!(warm_list.auth_user_db_queries, 0);
+        assert_eq!(warm_list.village_ids_db_queries, 0);
+        assert_eq!(warm_list.milk_societies_db_queries, 0);
+        assert_eq!(warm_list.custom_schemes_db_queries, 0);
+
+        let ((st_warm_get, _, _), warm_get) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                &record_get_uri,
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_warm_get, StatusCode::OK);
+        assert_eq!(warm_get.auth_user_db_queries, 0);
+        assert_eq!(warm_get.village_ids_db_queries, 0);
+        assert_eq!(warm_get.milk_societies_db_queries, 0);
+        assert_eq!(warm_get.custom_schemes_db_queries, 0);
+
+        let ((st_warm_create, _, _), warm_create) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::POST,
+                "/api/records",
+                Some(&admin_token),
+                Some(json!({
+                    "village_id": "melur",
+                    "sl_no": 9002,
+                    "member_number": "CACHE-TEST-002",
+                    "member_name": "Cache Test Member 2",
+                    "milk_quantity_liters": 25.0,
+                    "milch_animals_in_milk": 1,
+                    "milch_animals_dry": 0,
+                    "services": {}
+                })),
+            )
+        })
+        .await;
+        assert_eq!(st_warm_create, StatusCode::CREATED);
+        assert_eq!(warm_create.auth_user_db_queries, 0);
+        assert_eq!(warm_create.village_ids_db_queries, 0);
+        assert_eq!(warm_create.milk_societies_db_queries, 0);
+        assert_eq!(warm_create.custom_schemes_db_queries, 0);
+
+        let ((st_warm_upd, _, _), warm_upd) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::PUT,
+                &record_put_uri,
+                Some(&admin_token),
+                Some(json!({
+                    "village_id": "melur",
+                    "sl_no": 9001,
+                    "member_number": "CACHE-TEST-001",
+                    "member_name": "Cache Test Member Warm",
+                    "milk_quantity_liters": 55.0,
+                    "milch_animals_in_milk": 3,
+                    "milch_animals_dry": 0,
+                    "services": {}
+                })),
+            )
+        })
+        .await;
+        assert_eq!(st_warm_upd, StatusCode::OK);
+        assert_eq!(warm_upd.auth_user_db_queries, 0);
+        assert_eq!(warm_upd.village_ids_db_queries, 0);
+        assert_eq!(warm_upd.milk_societies_db_queries, 0);
+        assert_eq!(warm_upd.custom_schemes_db_queries, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_cold_import_preview_and_commit_scan_milk_societies_once() {
+    use aavin_membadu_backend::cache::with_cache_query_metrics;
+
+    with_test_app(10, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        let csv_bytes = b"Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Liters),Milch Animals In Milk,Milch Animals Dry\n1,IMP-SOC-01,Import Society Member,20,1,0\n".to_vec();
+
+        // Cold import_preview must scan milk_societies at most once
+        ctx.state.cache.invalidate_all();
+        let (ct_prev, body_prev) = build_multipart_body("file", "sample.csv", &csv_bytes);
+        let ((st_prev, _, _), prev_cold) = with_cache_query_metrics(|| {
+            send_raw(
+                &ctx.app,
+                Method::POST,
+                "/api/records/import/preview?village_id=melur",
+                Some(&admin_token),
+                Some(&ct_prev),
+                body_prev,
+            )
+        })
+        .await;
+        assert_eq!(st_prev, StatusCode::OK);
+        assert_eq!(
+            prev_cold.milk_societies_db_queries, 1,
+            "cold import_preview must query milk_societies at most once"
+        );
+
+        // Warm import_preview executes 0 auth/metadata queries
+        let (ct_prev2, body_prev2) = build_multipart_body("file", "sample.csv", &csv_bytes);
+        let ((st_prev2, _, _), prev_warm) = with_cache_query_metrics(|| {
+            send_raw(
+                &ctx.app,
+                Method::POST,
+                "/api/records/import/preview?village_id=melur",
+                Some(&admin_token),
+                Some(&ct_prev2),
+                body_prev2,
+            )
+        })
+        .await;
+        assert_eq!(st_prev2, StatusCode::OK);
+        assert_eq!(prev_warm.auth_user_db_queries, 0);
+        assert_eq!(prev_warm.village_ids_db_queries, 0);
+        assert_eq!(prev_warm.milk_societies_db_queries, 0);
+        assert_eq!(prev_warm.custom_schemes_db_queries, 0);
+
+        // Cold import_commit must scan milk_societies at most once
+        ctx.state.cache.invalidate_all();
+        let (ct_commit, body_commit) = build_multipart_with_fields(
+            &[("village_id", "melur"), ("mode", "upsert")],
+            "file",
+            "sample.csv",
+            &csv_bytes,
+        );
+        let ((st_commit, _, _), commit_cold) = with_cache_query_metrics(|| {
+            send_raw(
+                &ctx.app,
+                Method::POST,
+                "/api/records/import/commit",
+                Some(&admin_token),
+                Some(&ct_commit),
+                body_commit,
+            )
+        })
+        .await;
+        assert_eq!(st_commit, StatusCode::OK);
+        assert_eq!(
+            commit_cold.milk_societies_db_queries, 1,
+            "cold import_commit must query milk_societies at most once"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_auth_cache_and_schema_cache_invalidation_and_benchmark() {
+    use aavin_membadu_backend::cache::with_cache_query_metrics;
+    use std::time::Instant;
+
+    with_test_app(20, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // --- 1. Auth user cache + immediate invalidation on password change, deactivation, deletion ---
+        let (st_cu, _, created_user) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/users",
+            Some(&admin_token),
+            Some(json!({
+                "username": "cache_op_user",
+                "password": "Password@123",
+                "role": "village_user",
+                "village_id": "melur"
+            })),
+        )
+        .await;
+        assert_eq!(st_cu, StatusCode::CREATED);
+        let user_id = created_user["id"].as_str().unwrap().to_string();
+
+        let (op_token1, _) = login_as(&ctx.app, "cache_op_user", "Password@123").await;
+
+        // Cold auth extraction -> 1 DB query; warm -> 0 DB queries
+        ctx.state.cache.invalidate_all();
+        let ((st1, _, _), m1) = with_cache_query_metrics(|| {
+            send_json(&ctx.app, Method::GET, "/api/records", Some(&op_token1), None)
+        })
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(m1.auth_user_db_queries, 1);
+
+        let ((st2, _, _), m2) = with_cache_query_metrics(|| {
+            send_json(&ctx.app, Method::GET, "/api/records", Some(&op_token1), None)
+        })
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(m2.auth_user_db_queries, 0);
+
+        // Password change immediately invalidates cached user -> old token rejected with 401
+        let (st_pw, _, pw_body) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/auth/change-password",
+            Some(&op_token1),
+            Some(json!({
+                "current_password": "Password@123",
+                "new_password": "NewPassword@456"
+            })),
+        )
+        .await;
+        assert_eq!(st_pw, StatusCode::OK);
+        let op_token2 = pw_body["token"].as_str().unwrap().to_string();
+
+        let (st_old_tok, _, _) =
+            send_json(&ctx.app, Method::GET, "/api/records", Some(&op_token1), None).await;
+        assert_eq!(
+            st_old_tok,
+            StatusCode::UNAUTHORIZED,
+            "revoked token must be rejected immediately after password change"
+        );
+
+        // Warm cache with new token, then deactivate user -> immediately rejected with 401
+        let (st_new_ok, _, _) =
+            send_json(&ctx.app, Method::GET, "/api/records", Some(&op_token2), None).await;
+        assert_eq!(st_new_ok, StatusCode::OK);
+        let ((st_new_warm, _, _), m_warm) = with_cache_query_metrics(|| {
+            send_json(&ctx.app, Method::GET, "/api/records", Some(&op_token2), None)
+        })
+        .await;
+        assert_eq!(st_new_warm, StatusCode::OK);
+        assert_eq!(m_warm.auth_user_db_queries, 0);
+
+        let (st_deact, _, _) = send_json(
+            &ctx.app,
+            Method::PUT,
+            &format!("/api/users/{user_id}/status"),
+            Some(&admin_token),
+            Some(json!({ "active": false })),
+        )
+        .await;
+        assert_eq!(st_deact, StatusCode::OK);
+
+        let (st_after_deact, _, _) =
+            send_json(&ctx.app, Method::GET, "/api/records", Some(&op_token2), None).await;
+        assert_eq!(
+            st_after_deact,
+            StatusCode::UNAUTHORIZED,
+            "deactivated user must be rejected immediately"
+        );
+
+        // Re-activate, login, warm cache, then delete user -> immediately rejected with 401
+        let (st_react, _, _) = send_json(
+            &ctx.app,
+            Method::PUT,
+            &format!("/api/users/{user_id}/status"),
+            Some(&admin_token),
+            Some(json!({ "active": true })),
+        )
+        .await;
+        assert_eq!(st_react, StatusCode::OK);
+        let (op_token3, _) = login_as(&ctx.app, "cache_op_user", "NewPassword@456").await;
+        let (st_t3, _, _) =
+            send_json(&ctx.app, Method::GET, "/api/records", Some(&op_token3), None).await;
+        assert_eq!(st_t3, StatusCode::OK);
+
+        let (st_del, _, _) = send_json(
+            &ctx.app,
+            Method::DELETE,
+            &format!("/api/users/{user_id}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::OK);
+
+        let (st_after_del, _, _) =
+            send_json(&ctx.app, Method::GET, "/api/records", Some(&op_token3), None).await;
+        assert_eq!(
+            st_after_del,
+            StatusCode::UNAUTHORIZED,
+            "deleted user must be rejected immediately"
+        );
+
+        // --- 2. Schema 304 zero-query cache + immediate invalidation on org & scheme writes ---
+        ctx.state.cache.invalidate_all();
+        let ((st_s_cold, h_s_cold, _), m_s_cold) = with_cache_query_metrics(|| {
+            send_raw(&ctx.app, Method::GET, "/api/schema", None, None, Vec::new())
+        })
+        .await;
+        assert_eq!(st_s_cold, StatusCode::OK);
+        assert_eq!(m_s_cold.schema_db_queries, 6);
+        let etag1 = h_s_cold
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        let (res_304, m_s_304) = with_cache_query_metrics(|| async {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/schema")
+                .header("if-none-match", etag1.as_str())
+                .body(Body::empty())
+                .unwrap();
+            ctx.app.clone().oneshot(req).await.unwrap()
+        })
+        .await;
+        assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            m_s_304.schema_db_queries, 0,
+            "warm conditional GET /api/schema 304 must execute 0 MongoDB queries"
+        );
+
+        // Mutate a district -> schema cache immediately invalidated
+        let (st_d, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/org/districts",
+            Some(&admin_token),
+            Some(json!({ "code": "TST-DIST", "name": "Test District" })),
+        )
+        .await;
+        assert_eq!(st_d, StatusCode::CREATED);
+
+        let (res_after_dist, m_after_dist) = with_cache_query_metrics(|| async {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/schema")
+                .header("if-none-match", etag1.as_str())
+                .body(Body::empty())
+                .unwrap();
+            ctx.app.clone().oneshot(req).await.unwrap()
+        })
+        .await;
+        assert_eq!(res_after_dist.status(), StatusCode::OK);
+        assert_eq!(m_after_dist.schema_db_queries, 6);
+        let etag2 = res_after_dist
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(etag1, etag2);
+
+        // Mutate a custom scheme -> schema cache immediately invalidated
+        let (st_cs, _, cs_body) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/schemes",
+            Some(&admin_token),
+            Some(json!({
+                "code": "CS-CACHE-01",
+                "label": "Cache Test Scheme",
+                "category": "Welfare"
+            })),
+        )
+        .await;
+        assert_eq!(st_cs, StatusCode::CREATED);
+        let cs_id = cs_body["id"].as_str().unwrap().to_string();
+
+        let (res_after_cs, _) = with_cache_query_metrics(|| async {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/schema")
+                .header("if-none-match", etag2.as_str())
+                .body(Body::empty())
+                .unwrap();
+            ctx.app.clone().oneshot(req).await.unwrap()
+        })
+        .await;
+        assert_eq!(res_after_cs.status(), StatusCode::OK);
+        let etag3 = res_after_cs
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(etag2, etag3);
+
+        // Cleanup district and scheme
+        let (st_dd, _, _) = send_json(
+            &ctx.app,
+            Method::DELETE,
+            "/api/org/districts/TST-DIST",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_dd, StatusCode::OK);
+        let (st_dcs, _, _) = send_json(
+            &ctx.app,
+            Method::DELETE,
+            &format!("/api/schemes/{cs_id}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_dcs, StatusCode::OK);
+
+        // --- 3. Cold vs Warm steady-state benchmark (20 iterations) ---
+        let iters = 20_usize;
+        let cold_start = Instant::now();
+        let mut cold_meta_queries = 0_usize;
+        for _ in 0..iters {
+            ctx.state.cache.invalidate_all();
+            let ((st, _, _), m) = with_cache_query_metrics(|| {
+                send_json(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/records?village_id=melur",
+                    Some(&admin_token),
+                    None,
+                )
+            })
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            cold_meta_queries += m.auth_user_db_queries
+                + m.village_ids_db_queries
+                + m.milk_societies_db_queries
+                + m.custom_schemes_db_queries;
+        }
+        let cold_elapsed = cold_start.elapsed();
+
+        // Warm steady state (cache already populated from last iteration)
+        let warm_start = Instant::now();
+        let mut warm_meta_queries = 0_usize;
+        for _ in 0..iters {
+            let ((st, _, _), m) = with_cache_query_metrics(|| {
+                send_json(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/records?village_id=melur",
+                    Some(&admin_token),
+                    None,
+                )
+            })
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            warm_meta_queries += m.auth_user_db_queries
+                + m.village_ids_db_queries
+                + m.milk_societies_db_queries
+                + m.custom_schemes_db_queries;
+        }
+        let warm_elapsed = warm_start.elapsed();
+
+        assert_eq!(cold_meta_queries, iters * 3);
+        assert_eq!(warm_meta_queries, 0);
+        eprintln!(
+            "list_records benchmark ({iters} iters): cold={cold_elapsed:?} ({cold_meta_queries} auth+meta queries) vs warm={warm_elapsed:?} ({warm_meta_queries} auth+meta queries)"
+        );
+    })
+    .await;
+}
+

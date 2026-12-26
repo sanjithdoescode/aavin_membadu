@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod cache;
 pub mod config;
 pub mod db;
 pub mod error;
@@ -28,6 +29,7 @@ use tracing::Instrument;
 
 use crate::{
     auth::LoginRateLimiter,
+    cache::AppCache,
     config::AppConfig,
     db::Db,
     error::AppError,
@@ -38,6 +40,7 @@ pub struct AppState {
     pub config: AppConfig,
     pub db: Db,
     pub rate_limiter: LoginRateLimiter,
+    pub cache: AppCache,
 }
 
 pub async fn init_app_state() -> Result<Arc<AppState>, AppError> {
@@ -71,6 +74,7 @@ pub async fn init_app_state_with_config(config: AppConfig) -> Result<Arc<AppStat
         config,
         db,
         rate_limiter,
+        cache: AppCache::new(),
     }))
 }
 

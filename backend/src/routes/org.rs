@@ -399,6 +399,7 @@ pub async fn create_district(
         updated_at: now,
     };
     col.insert_one(&doc).await?;
+    state.cache.invalidate_metadata_and_schema();
     Ok((StatusCode::CREATED, Json(doc)))
 }
 
@@ -428,6 +429,7 @@ pub async fn delete_district(
     if res.deleted_count == 0 {
         return Err(AppError::NotFound("District not found".to_string()));
     }
+    state.cache.invalidate_metadata_and_schema();
     Ok(Json(serde_json::json!({ "deleted": true, "code": code })))
 }
 
@@ -472,6 +474,7 @@ pub async fn create_union(
         updated_at: now,
     };
     col.insert_one(&doc).await?;
+    state.cache.invalidate_metadata_and_schema();
     Ok((StatusCode::CREATED, Json(doc)))
 }
 
@@ -501,6 +504,7 @@ pub async fn delete_union(
     if res.deleted_count == 0 {
         return Err(AppError::NotFound("Union not found".to_string()));
     }
+    state.cache.invalidate_metadata_and_schema();
     Ok(Json(serde_json::json!({ "deleted": true, "code": code })))
 }
 
@@ -543,6 +547,7 @@ pub async fn create_bmc(
         updated_at: now,
     };
     col.insert_one(&doc).await?;
+    state.cache.invalidate_metadata_and_schema();
     Ok((StatusCode::CREATED, Json(doc)))
 }
 
@@ -572,6 +577,7 @@ pub async fn delete_bmc(
     if res.deleted_count == 0 {
         return Err(AppError::NotFound("BMC not found".to_string()));
     }
+    state.cache.invalidate_metadata_and_schema();
     Ok(Json(serde_json::json!({ "deleted": true, "code": code })))
 }
 
@@ -638,6 +644,7 @@ pub async fn create_village(
     };
     col.insert_one(&doc).await?;
     state.db.ensure_record_indexes(&id).await?;
+    state.cache.invalidate_metadata_and_schema();
     Ok((StatusCode::CREATED, Json(doc)))
 }
 
@@ -760,6 +767,7 @@ pub async fn create_society(
         updated_at: now,
     };
     col.insert_one(&doc).await?;
+    state.cache.invalidate_metadata_and_schema();
 
     Ok((
         StatusCode::CREATED,
@@ -819,5 +827,6 @@ pub async fn delete_society(
     }
 
     col.delete_one(doc! { "_id": soc.id }).await?;
+    state.cache.invalidate_metadata_and_schema();
     Ok(Json(serde_json::json!({ "deleted": true, "society_id": society_id })))
 }

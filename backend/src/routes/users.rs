@@ -178,6 +178,7 @@ pub async fn create_user(
     };
 
     users_col.insert_one(&doc).await?;
+    state.cache.invalidate_auth_user(&doc.username);
     Ok((StatusCode::CREATED, Json(VillageUserPublic::from(&doc))))
 }
 
@@ -210,6 +211,7 @@ pub async fn update_user_status(
     target.updated_at = Utc::now();
 
     col.replace_one(doc! { "_id": oid }, &target).await?;
+    state.cache.invalidate_auth_user(&target.username);
     Ok(Json(VillageUserPublic::from(&target)))
 }
 
@@ -235,5 +237,6 @@ pub async fn delete_user(
     }
 
     col.delete_one(doc! { "_id": oid }).await?;
+    state.cache.invalidate_auth_user(&target.username);
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
 }

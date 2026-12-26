@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
     io::Cursor,
     sync::Arc,
@@ -24,6 +24,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::AuthUser,
+    cache::{
+        record_custom_schemes_db_query, record_milk_societies_db_query,
+        record_village_ids_db_query,
+    },
     db::{case_insensitive_collation, Db},
     error::AppError,
     models::{
@@ -175,46 +179,80 @@ fn sanitize_spreadsheet_text(value: &str) -> String {
 }
 
 pub async fn load_custom_schemes(state: &AppState) -> Result<Vec<CustomSchemeDoc>, AppError> {
+    if let Some(cached) = state.cache.get_custom_schemes() {
+        return Ok(cached);
+    }
+    record_custom_schemes_db_query();
     let mut cur = state.db.custom_schemes_collection().find(doc! {}).await?;
     let mut schemes = Vec::new();
     while let Some(s) = cur.try_next().await? {
         schemes.push(s);
     }
     schemes.sort_by(|a, b| a.code.cmp(&b.code));
+    state.cache.set_custom_schemes(schemes.clone());
     Ok(schemes)
 }
 
 pub async fn load_all_village_ids(state: &AppState) -> Result<Vec<String>, AppError> {
+    if let Some(cached) = state.cache.get_village_ids() {
+        return Ok(cached);
+    }
+    record_village_ids_db_query();
     let mut cur = state.db.villages_collection().find(doc! {}).await?;
     let mut ids = Vec::new();
     while let Some(v) = cur.try_next().await? {
         ids.push(v.id);
     }
+    state.cache.set_village_ids(ids.clone());
     Ok(ids)
 }
 
-async fn load_societies_for_villages(
+pub async fn load_societies_for_villages(
     state: &AppState,
     village_ids: &[String],
 ) -> Result<Vec<MilkSocietyDoc>, AppError> {
-    let mut cur = state.db.milk_societies_collection().find(doc! {}).await?;
-    let mut out = Vec::new();
-    while let Some(s) = cur.try_next().await? {
-        if village_ids.contains(&s.village_id) {
+    if village_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let unique_vids: Vec<String> = village_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let (mut out, missing_vids) = state.cache.get_societies_for_villages(&unique_vids);
+    if !missing_vids.is_empty() {
+        record_milk_societies_db_query();
+        let mut grouped: HashMap<String, Vec<MilkSocietyDoc>> = missing_vids
+            .iter()
+            .map(|vid| (vid.clone(), Vec::new()))
+            .collect();
+        let mut cur = state
+            .db
+            .milk_societies_collection()
+            .find(doc! { "village_id": { "$in": &missing_vids } })
+            .await?;
+        while let Some(s) = cur.try_next().await? {
+            if let Some(bucket) = grouped.get_mut(&s.village_id) {
+                bucket.push(s.clone());
+            }
             out.push(s);
         }
+        state.cache.set_societies_for_villages(grouped);
     }
+
     out.sort_by(|a, b| a.village_id.cmp(&b.village_id).then(a.code.cmp(&b.code)));
     Ok(out)
 }
 
-async fn resolve_village_society(
-    state: &AppState,
+fn resolve_society_from_list(
+    societies: &[MilkSocietyDoc],
     village_id: &str,
     requested_society_id: Option<&str>,
     auth: &AuthUser,
 ) -> Result<MilkSocietyDoc, AppError> {
-    let societies = load_societies_for_villages(state, &[village_id.to_string()]).await?;
     if societies.is_empty() {
         return Err(AppError::BadRequest(format!(
             "No milk societies exist under village '{village_id}'. Create a milk society first."
@@ -242,13 +280,24 @@ async fn resolve_village_society(
     };
 
     societies
-        .into_iter()
+        .iter()
         .find(|s| s.society_id == wanted || s.code.eq_ignore_ascii_case(&wanted))
+        .cloned()
         .ok_or_else(|| {
             AppError::BadRequest(format!(
                 "Milk society '{wanted}' was not found under village '{village_id}'"
             ))
         })
+}
+
+async fn resolve_village_society(
+    state: &AppState,
+    village_id: &str,
+    requested_society_id: Option<&str>,
+    auth: &AuthUser,
+) -> Result<MilkSocietyDoc, AppError> {
+    let societies = load_societies_for_villages(state, &[village_id.to_string()]).await?;
+    resolve_society_from_list(&societies, village_id, requested_society_id, auth)
 }
 
 pub(crate) const MULTI_VILLAGE_CONCURRENCY: usize = 8;
@@ -979,18 +1028,34 @@ pub async fn list_records(
     let society_filter = auth.resolve_society_filter(query.society_id.as_deref())?;
 
     let include_summary = query.include_summary.unwrap_or(true);
-    let custom_schemes = load_custom_schemes(&state).await?;
-    let visible_societies: Vec<MilkSocietyDoc> = if include_summary {
-        load_societies_for_villages(&state, &scoped_villages)
-            .await?
-            .into_iter()
-            .filter(|s| {
-                !auth.is_society_user() || auth.society_id.as_deref() == Some(s.society_id.as_str())
-            })
-            .collect()
-    } else {
-        Vec::new()
+    let needs_custom_schemes = query
+        .category
+        .as_deref()
+        .is_some_and(|s| !s.is_empty() && s != "all");
+
+    let schemes_fut = async {
+        if needs_custom_schemes {
+            load_custom_schemes(&state).await
+        } else {
+            Ok(Vec::new())
+        }
     };
+    let societies_fut = async {
+        if include_summary {
+            let list = load_societies_for_villages(&state, &scoped_villages).await?;
+            Ok::<Vec<MilkSocietyDoc>, AppError>(
+                list.into_iter()
+                    .filter(|s| {
+                        !auth.is_society_user()
+                            || auth.society_id.as_deref() == Some(s.society_id.as_str())
+                    })
+                    .collect(),
+            )
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let (custom_schemes, visible_societies) = tokio::try_join!(schemes_fut, societies_fut)?;
 
     let sort_key = query.sort.as_deref().unwrap_or("sl_no");
     let desc = query.order.as_deref().unwrap_or("asc") == "desc";
@@ -1357,9 +1422,8 @@ pub async fn get_record(
 ) -> Result<Json<MemberRecordDto>, AppError> {
     let oid = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid record ID".to_string()))?;
-    let custom_schemes = load_custom_schemes(&state).await?;
     let (_, doc) = find_record_across_scope(&state, &auth, oid, query.village_id.as_deref()).await?;
-    Ok(Json(MemberRecordDto::from_doc(doc, &custom_schemes)))
+    Ok(Json(MemberRecordDto::from_doc(doc, &[])))
 }
 
 fn validate_upsert(payload: &UpsertMemberRequest) -> Result<(String, String), AppError> {
@@ -1398,7 +1462,6 @@ pub async fn create_record(
         &auth,
     )
     .await?;
-    let custom_schemes = load_custom_schemes(&state).await?;
 
     let col = state.db.records_collection(&target_village_id);
     if col
@@ -1445,7 +1508,7 @@ pub async fn create_record(
     col.insert_one(&doc).await?;
     Ok((
         StatusCode::CREATED,
-        Json(MemberRecordDto::from_doc(doc, &custom_schemes)),
+        Json(MemberRecordDto::from_doc(doc, &[])),
     ))
 }
 
@@ -1458,7 +1521,6 @@ pub async fn update_record(
     let oid = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid record ID".to_string()))?;
     let (member_number, member_name) = validate_upsert(&payload)?;
-    let custom_schemes = load_custom_schemes(&state).await?;
 
     let (village_id, existing) =
         find_record_across_scope(&state, &auth, oid, payload.village_id.as_deref()).await?;
@@ -1518,7 +1580,7 @@ pub async fn update_record(
     };
 
     col.replace_one(doc! { "_id": oid }, &updated).await?;
-    Ok(Json(MemberRecordDto::from_doc(updated, &custom_schemes)))
+    Ok(Json(MemberRecordDto::from_doc(updated, &[])))
 }
 
 pub async fn delete_record(
@@ -1977,10 +2039,12 @@ pub async fn import_preview(
     let all_village_ids = load_all_village_ids(&state).await?;
     let target_village =
         auth.resolve_target_village(query.village_id.as_deref(), &all_village_ids)?;
-    let societies = load_societies_for_villages(&state, std::slice::from_ref(&target_village)).await?;
+    let (societies, custom_schemes) = tokio::try_join!(
+        load_societies_for_villages(&state, std::slice::from_ref(&target_village)),
+        load_custom_schemes(&state),
+    )?;
     let default_society =
-        resolve_village_society(&state, &target_village, query.society_id.as_deref(), &auth).await?;
-    let custom_schemes = load_custom_schemes(&state).await?;
+        resolve_society_from_list(&societies, &target_village, query.society_id.as_deref(), &auth)?;
 
     let mut filename = String::new();
     let mut file_bytes = Vec::new();
@@ -2321,15 +2385,16 @@ pub async fn import_commit(
     let all_village_ids = load_all_village_ids(&state).await?;
     let target_village =
         auth.resolve_target_village(village_id.as_deref(), &all_village_ids)?;
-    let societies = load_societies_for_villages(&state, std::slice::from_ref(&target_village)).await?;
-    let default_society = resolve_village_society(
-        &state,
+    let (societies, custom_schemes) = tokio::try_join!(
+        load_societies_for_villages(&state, std::slice::from_ref(&target_village)),
+        load_custom_schemes(&state),
+    )?;
+    let default_society = resolve_society_from_list(
+        &societies,
         &target_village,
         default_society_id.as_deref(),
         &auth,
-    )
-    .await?;
-    let custom_schemes = load_custom_schemes(&state).await?;
+    )?;
 
     let col_raw = state
         .db

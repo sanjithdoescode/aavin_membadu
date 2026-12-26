@@ -18,7 +18,13 @@ use mongodb::bson::doc;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 
-use crate::{error::AppError, models::VillageUserDoc, schema::validate_slug_id, AppState};
+use crate::{
+    cache::{record_auth_user_db_query, CachedAuthUser},
+    error::AppError,
+    models::VillageUserDoc,
+    schema::validate_slug_id,
+    AppState,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
@@ -321,12 +327,24 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
 
         let claims = decode_token(token, &state.config.jwt_secret)?;
 
-        let user = state
-            .db
-            .users_collection()
-            .find_one(doc! { "username": &claims.username })
-            .await?
-            .ok_or_else(|| AppError::Unauthorized("Session user no longer exists".to_string()))?;
+        let user = if let Some(cached) = state.cache.get_auth_user(&claims.username) {
+            cached
+        } else {
+            record_auth_user_db_query();
+            let doc = state
+                .db
+                .users_collection()
+                .find_one(doc! { "username": &claims.username })
+                .await?
+                .ok_or_else(|| {
+                    AppError::Unauthorized("Session user no longer exists".to_string())
+                })?;
+            let cached = CachedAuthUser::from(&doc);
+            if cached.active {
+                state.cache.set_auth_user(cached.clone());
+            }
+            cached
+        };
 
         if !user.active {
             return Err(AppError::Unauthorized("Account has been deactivated".to_string()));
@@ -342,7 +360,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         }
 
         Ok(AuthUser {
-            _user_id: user.id.to_hex(),
+            _user_id: user.user_id,
             username: user.username,
             role: user.role,
             village_id: user.village_id,
