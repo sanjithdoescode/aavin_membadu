@@ -2012,28 +2012,32 @@ async fn test_analytics_org_and_schema_parity_edge_cases_and_regression() {
             },
         );
         let edge_services_count = count_received_services(&edge_services) as u32;
+        let mut edge_doc = MemberRecordDoc {
+            id: ObjectId::new(),
+            village_id: "thirumanagalam".to_string(),
+            society_id: thm_soc_id.clone(),
+            society_name: thm_soc_name,
+            society_code: thm_soc_code,
+            sl_no: 9999,
+            member_number: "EDGE-PARITY-9999".to_string(),
+            member_name: "Edge Parity Producer".to_string(),
+            milk_quantity_liters: 999.75,
+            milch_animals_in_milk: 6,
+            milch_animals_dry: 2,
+            services_count: edge_services_count,
+            received_services: Vec::new(),
+            search_tokens: Vec::new(),
+            services: edge_services,
+            source_sheet: "EdgeSheet".to_string(),
+            remarks: None,
+            created_by: "test".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        edge_doc.refresh_materialized_fields();
         ctx.db
             .records_collection("thirumanagalam")
-            .insert_one(MemberRecordDoc {
-                id: ObjectId::new(),
-                village_id: "thirumanagalam".to_string(),
-                society_id: thm_soc_id.clone(),
-                society_name: thm_soc_name,
-                society_code: thm_soc_code,
-                sl_no: 9999,
-                member_number: "EDGE-PARITY-9999".to_string(),
-                member_name: "Edge Parity Producer".to_string(),
-                milk_quantity_liters: 999.75,
-                milch_animals_in_milk: 6,
-                milch_animals_dry: 2,
-                services_count: edge_services_count,
-                services: edge_services,
-                source_sheet: "EdgeSheet".to_string(),
-                remarks: None,
-                created_by: "test".to_string(),
-                created_at: now,
-                updated_at: now,
-            })
+            .insert_one(edge_doc)
             .await
             .unwrap();
 
@@ -3394,7 +3398,7 @@ async fn sparse_services_api_storage_and_legacy_dense_compatibility() {
         assert_eq!(dense_map.len(), aavin_membadu_backend::schema::SERVICE_COLUMNS.len());
 
         let legacy_oid = ObjectId::new();
-        let legacy_doc = MemberRecordDoc {
+        let mut legacy_doc = MemberRecordDoc {
             id: legacy_oid,
             village_id: "thirumanagalam".to_string(),
             society_id: seeded_doc.society_id.clone(),
@@ -3407,6 +3411,8 @@ async fn sparse_services_api_storage_and_legacy_dense_compatibility() {
             milch_animals_in_milk: 2,
             milch_animals_dry: 1,
             services_count: 2,
+            received_services: Vec::new(),
+            search_tokens: Vec::new(),
             services: dense_map,
             source_sheet: "Legacy".to_string(),
             remarks: None,
@@ -3414,6 +3420,7 @@ async fn sparse_services_api_storage_and_legacy_dense_compatibility() {
             created_at: now,
             updated_at: now,
         };
+        legacy_doc.refresh_materialized_fields();
         ctx.db
             .records_collection("thirumanagalam")
             .insert_one(&legacy_doc)
@@ -3856,7 +3863,7 @@ async fn test_multi_village_two_phase_sort_parity_all_keys_and_directions() {
                 );
             }
             let ts = base_time + Duration::seconds(row.updated_offset_secs);
-            let doc = MemberRecordDoc {
+            let mut doc = MemberRecordDoc {
                 id: ObjectId::new(),
                 village_id: row.village.to_string(),
                 society_id: row.society_id.to_string(),
@@ -3869,6 +3876,8 @@ async fn test_multi_village_two_phase_sort_parity_all_keys_and_directions() {
                 milch_animals_in_milk: row.in_milk,
                 milch_animals_dry: row.dry,
                 services_count: row.services_count,
+                received_services: Vec::new(),
+                search_tokens: Vec::new(),
                 services,
                 source_sheet: "Sheet1".to_string(),
                 remarks: Some(format!("Remark for {}", row.member_number)),
@@ -3876,6 +3885,7 @@ async fn test_multi_village_two_phase_sort_parity_all_keys_and_directions() {
                 created_at: ts,
                 updated_at: ts,
             };
+            doc.refresh_materialized_fields();
             ctx.db
                 .records_collection(row.village)
                 .insert_one(&doc)
@@ -4064,7 +4074,7 @@ async fn test_multi_village_deep_page_hydration_bound_and_concurrent_delete() {
                 if i == 10 || i == 20 {
                     sample_winners.push(((*vid).to_string(), oid));
                 }
-                batch.push(MemberRecordDoc {
+                let mut doc = MemberRecordDoc {
                     id: oid,
                     village_id: (*vid).to_string(),
                     society_id: format!("soc-{v_idx}"),
@@ -4077,13 +4087,17 @@ async fn test_multi_village_deep_page_hydration_bound_and_concurrent_delete() {
                     milch_animals_in_milk: ((i + v_idx as i64) % 7) as u32,
                     milch_animals_dry: ((i * 3 + v_idx as i64) % 5) as u32,
                     services_count: services.len() as u32,
+                    received_services: Vec::new(),
+                    search_tokens: Vec::new(),
                     services,
                     source_sheet: "BulkSheet".to_string(),
                     remarks: Some(format!("Extended remarks text for {vid} record {i}")),
                     created_by: "admin".to_string(),
                     created_at: now,
                     updated_at: now,
-                });
+                };
+                doc.refresh_materialized_fields();
+                batch.push(doc);
             }
             ctx.db
                 .records_collection(vid)
@@ -4817,4 +4831,497 @@ async fn test_auth_cache_and_schema_cache_invalidation_and_benchmark() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_received_services_and_search_tokens_write_paths_backfill_and_parity() {
+    use chrono::Utc;
+    use mongodb::bson::{doc, oid::ObjectId, Document};
+
+    with_test_app(30, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // 1. Verify all 6 new multikey indexes exist on static village
+        let expected_new_indexes = [
+            "received_services_1",
+            "society_id_1_received_services_1",
+            "search_tokens_1",
+            "received_services_1_ci",
+            "society_id_1_received_services_1_ci",
+            "search_tokens_1_ci",
+        ];
+        let thm_col = ctx.db.records_collection("thirumanagalam");
+        let thm_names = thm_col.list_index_names().await.unwrap();
+        for name in &expected_new_indexes {
+            assert!(
+                thm_names.iter().any(|n| n == name),
+                "missing index {name} on records_thirumanagalam; found: {thm_names:?}"
+            );
+        }
+
+        // 2. Seeded docs materialize received_services and search_tokens, omitted from DTO JSON
+        let seeded = thm_col.find_one(doc! {}).await.unwrap().unwrap();
+        assert_eq!(seeded.received_services.len(), seeded.services_count as usize);
+        assert!(!seeded.search_tokens.is_empty());
+
+        let (list_st, _, list_raw) = send_raw(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&limit=5",
+            Some(&admin_token),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(list_st, StatusCode::OK);
+        let list_text = String::from_utf8(list_raw).unwrap();
+        assert!(!list_text.contains("\"received_services\""));
+        assert!(!list_text.contains("\"search_tokens\""));
+
+        // 3. POST /api/records and PUT /api/records/:id synchronize materialized fields
+        let create_payload = json!({
+            "village_id": "thirumanagalam",
+            "sl_no": 8842,
+            "member_number": "THM-TOK-8842",
+            "member_name": "முருகன் Velan",
+            "milk_quantity_liters": 24.5,
+            "milch_animals_in_milk": 3,
+            "milch_animals_dry": 1,
+            "remarks": "Special dairy beneficiary",
+            "services": {
+                "kcc_loan": { "received": false, "detail": "Rs 75000 சிறப்பு" },
+                "$custom.scheme.v1": { "received": true, "detail": "DotDollarGrant" },
+                "milk_testing": { "received": false, "detail": "   " }
+            }
+        });
+        let (c_st, _, c_raw) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some("application/json"),
+            serde_json::to_vec(&create_payload).unwrap(),
+        )
+        .await;
+        assert_eq!(c_st, StatusCode::CREATED);
+        let c_text = String::from_utf8(c_raw).unwrap();
+        assert!(!c_text.contains("\"received_services\""));
+        assert!(!c_text.contains("\"search_tokens\""));
+        let created: Value = serde_json::from_str(&c_text).unwrap();
+        let created_id = created["id"].as_str().unwrap().to_string();
+
+        let stored = thm_col
+            .find_one(doc! { "member_number": "THM-TOK-8842" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.received_services, vec!["$custom.scheme.v1", "kcc_loan"]);
+        assert!(!stored.search_tokens.is_empty());
+
+        // Filter by dotted/$ custom key and search by English, Tamil, numeric sl_no, and service detail
+        for query_uri in [
+            "/api/records?village_id=thirumanagalam&service=$custom.scheme.v1",
+            "/api/records?village_id=thirumanagalam&category=Loans%20%26%20Financial&search=THM-TOK-8842",
+            "/api/records?village_id=thirumanagalam&search=%E0%AE%AE%E0%AF%81%E0%AE%B0%E0%AF%81%E0%AE%95%E0%AE%A9%E0%AF%8D",
+            "/api/records?village_id=thirumanagalam&search=8842",
+            "/api/records?village_id=thirumanagalam&search=75000",
+            "/api/records?village_id=thirumanagalam&search=%E0%AE%9A%E0%AE%BF%E0%AE%B1%E0%AE%AA%E0%AF%8D%E0%AE%AA%E0%AF%81",
+            "/api/records?village_id=thirumanagalam&search=DotDollarGrant",
+            "/api/records?village_id=thirumanagalam&search=beneficiary&sort=name&order=asc",
+        ] {
+            let (st, _, body) = send_json(&ctx.app, Method::GET, query_uri, Some(&admin_token), None).await;
+            assert_eq!(st, StatusCode::OK, "failed for {query_uri}");
+            let recs = body["records"].as_array().unwrap();
+            assert!(
+                recs.iter().any(|r| r["member_number"] == "THM-TOK-8842"),
+                "expected THM-TOK-8842 for {query_uri}, got {recs:?}"
+            );
+        }
+
+        // Export CSV uses the exact same indexed filter path
+        let (exp_st, _, exp_bytes) = send_raw(
+            &ctx.app,
+            Method::GET,
+            "/api/records/export/csv?village_id=thirumanagalam&service=$custom.scheme.v1&search=DotDollarGrant",
+            Some(&admin_token),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(exp_st, StatusCode::OK);
+        let csv_text = String::from_utf8(exp_bytes).unwrap();
+        assert!(csv_text.contains("THM-TOK-8842"));
+
+        // PUT /api/records/:id updates materialized fields
+        let update_payload = json!({
+            "village_id": "thirumanagalam",
+            "sl_no": 8842,
+            "member_number": "THM-TOK-8842",
+            "member_name": "Updated Selvi",
+            "milk_quantity_liters": 26.0,
+            "milch_animals_in_milk": 3,
+            "milch_animals_dry": 1,
+            "remarks": "Revised remark",
+            "services": {
+                "cattle_feed": { "received": true, "detail": "FeedBag99" }
+            }
+        });
+        let (u_st, _, _) = send_json(
+            &ctx.app,
+            Method::PUT,
+            &format!("/api/records/{created_id}"),
+            Some(&admin_token),
+            Some(update_payload),
+        )
+        .await;
+        assert_eq!(u_st, StatusCode::OK);
+        let stored_updated = thm_col
+            .find_one(doc! { "member_number": "THM-TOK-8842" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_updated.received_services, vec!["cattle_feed"]);
+
+        // Old service no longer matches; new service and detail match
+        let (_, _, old_svc) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&service=$custom.scheme.v1",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert!(old_svc["records"].as_array().unwrap().is_empty());
+
+        let (_, _, new_svc) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/records?village_id=thirumanagalam&service=cattle_feed&search=FeedBag99",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(new_svc["records"].as_array().unwrap().len(), 1);
+
+        // 4. Dynamic village creation creates all new indexes, and backfills are idempotent
+        let (dv_st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/org/villages",
+            Some(&admin_token),
+            Some(json!({
+                "id": "dyn_tokens_village",
+                "name": "Dynamic Tokens Village",
+                "tamil_name": "கிராமம்",
+                "society_code": "MD-DTV-01",
+                "district_code": "MDU",
+                "union_code": "MDMPU",
+                "bmc_code": "THM-BMC"
+            })),
+        )
+        .await;
+        assert_eq!(dv_st, StatusCode::CREATED);
+
+        let dyn_col = ctx.db.records_collection("dyn_tokens_village");
+        let dyn_names = dyn_col.list_index_names().await.unwrap();
+        for name in &expected_new_indexes {
+            assert!(
+                dyn_names.iter().any(|n| n == name),
+                "missing index {name} on records_dyn_tokens_village; found: {dyn_names:?}"
+            );
+        }
+
+        // Insert raw legacy documents missing received_services & search_tokens on both static & dynamic villages
+        let now = Utc::now();
+        for (vid, mem_no) in [
+            ("thirumanagalam", "LEG-BACKFILL-STATIC"),
+            ("dyn_tokens_village", "LEG-BACKFILL-DYN"),
+        ] {
+            ctx.db
+                .database
+                .collection::<Document>(&format!("records_{vid}"))
+                .insert_one(doc! {
+                    "_id": ObjectId::new(),
+                    "village_id": vid,
+                    "society_id": "soc-legacy",
+                    "society_name": "Legacy Society",
+                    "society_code": "LEG-01",
+                    "sl_no": 7711_i64,
+                    "member_number": mem_no,
+                    "member_name": "Legacy Tamil பழனி",
+                    "milk_quantity_liters": 15.0,
+                    "milch_animals_in_milk": 1_i32,
+                    "milch_animals_dry": 0_i32,
+                    "services_count": 2_i32,
+                    "services": {
+                        "kcc_loan": { "received": true, "detail": "LegacyLoan55" },
+                        "cattle_feed": { "received": false, "detail": "  LegacyFeed  " },
+                        "milk_testing": { "received": false, "detail": "   " }
+                    },
+                    "source_sheet": "LegacySheet",
+                    "created_by": "legacy",
+                    "created_at": now.to_rfc3339(),
+                    "updated_at": now.to_rfc3339(),
+                })
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(ctx.db.backfill_received_services().await.unwrap(), 2);
+        assert_eq!(ctx.db.backfill_received_services().await.unwrap(), 0);
+        assert_eq!(ctx.db.backfill_search_tokens().await.unwrap(), 2);
+        assert_eq!(ctx.db.backfill_search_tokens().await.unwrap(), 0);
+
+        for (vid, mem_no) in [
+            ("thirumanagalam", "LEG-BACKFILL-STATIC"),
+            ("dyn_tokens_village", "LEG-BACKFILL-DYN"),
+        ] {
+            let (_, _, res) = send_json(
+                &ctx.app,
+                Method::GET,
+                &format!("/api/records?village_id={vid}&service=cattle_feed&search=LegacyLoan55"),
+                Some(&admin_token),
+                None,
+            )
+            .await;
+            let recs = res["records"].as_array().unwrap();
+            assert!(
+                recs.iter().any(|r| r["member_number"] == mem_no),
+                "backfilled doc {mem_no} in {vid} must match indexed service + search"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_explain_ixscan_for_service_category_and_search_filters_and_exports() {
+    use std::collections::BTreeMap;
+
+    use aavin_membadu_backend::{
+        models::{MemberRecordDoc, ServiceEntry},
+        routes::records::build_record_filter_doc,
+    };
+    use chrono::Utc;
+    use mongodb::bson::{doc, oid::ObjectId, Bson, Document};
+
+    fn collect_stages(val: &Bson, out: &mut Vec<String>) {
+        match val {
+            Bson::Document(d) => {
+                if let Ok(stage) = d.get_str("stage") {
+                    out.push(stage.to_string());
+                }
+                for (k, v) in d {
+                    if k == "rejectedPlans" || k == "allPlansExecution" {
+                        continue;
+                    }
+                    collect_stages(v, out);
+                }
+            }
+            Bson::Array(arr) => {
+                for item in arr {
+                    collect_stages(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_docs_examined(explain: &Document) -> i64 {
+        if let Ok(stats) = explain.get_document("executionStats") {
+            return stats
+                .get_i64("totalDocsExamined")
+                .or_else(|_| stats.get_i32("totalDocsExamined").map(i64::from))
+                .unwrap_or(-1);
+        }
+        if let Ok(stages) = explain.get_array("stages") {
+            for st in stages {
+                if let Some(d) = st.as_document()
+                    && let Ok(cursor) = d.get_document("$cursor")
+                    && let Ok(stats) = cursor.get_document("executionStats")
+                {
+                    return stats
+                        .get_i64("totalDocsExamined")
+                        .or_else(|_| stats.get_i32("totalDocsExamined").map(i64::from))
+                        .unwrap_or(-1);
+                }
+            }
+        }
+        -1
+    }
+
+    with_test_app(30, |ctx| async move {
+        let db = &ctx.db.database;
+        let col = ctx.db.records_collection("thirumanagalam");
+        let sample = col.find_one(doc! {}).await.unwrap().unwrap();
+        let society_id = sample.society_id.clone();
+
+        // Seed 250 additional records so collection size (~265) clearly separates IXSCAN from COLLSCAN
+        let now = Utc::now();
+        let mut batch = Vec::with_capacity(250);
+        for i in 1..=250_i64 {
+            let mut services = BTreeMap::new();
+            if i % 50 == 0 {
+                services.insert(
+                    "chaff_cutter".to_string(),
+                    ServiceEntry {
+                        received: true,
+                        detail: Some(format!("ChaffSubsidy-{i}")),
+                    },
+                );
+            }
+            if i % 40 == 0 {
+                services.insert(
+                    "kcc_loan".to_string(),
+                    ServiceEntry {
+                        received: true,
+                        detail: Some(format!("LoanGrant-{i}")),
+                    },
+                );
+            }
+            let mut doc = MemberRecordDoc {
+                id: ObjectId::new(),
+                village_id: "thirumanagalam".to_string(),
+                society_id: if i % 2 == 0 {
+                    society_id.clone()
+                } else {
+                    "other-soc".to_string()
+                },
+                society_name: "Test Society".to_string(),
+                society_code: "TST-01".to_string(),
+                sl_no: 1000 + i,
+                member_number: format!("EXPLAIN-{i:04}"),
+                member_name: if i == 125 {
+                    "UniqueNeedleProducer".to_string()
+                } else {
+                    format!("Routine Producer {i}")
+                },
+                milk_quantity_liters: 18.0,
+                milch_animals_in_milk: 2,
+                milch_animals_dry: 0,
+                services_count: 0,
+                received_services: Vec::new(),
+                search_tokens: Vec::new(),
+                services,
+                source_sheet: "ExplainSheet".to_string(),
+                remarks: None,
+                created_by: "admin".to_string(),
+                created_at: now,
+                updated_at: now,
+            };
+            doc.refresh_materialized_fields();
+            batch.push(doc);
+        }
+        col.insert_many(batch).await.unwrap();
+
+        let ci_collation = doc! { "locale": "en", "strength": 2 };
+        let svc_filter = build_record_filter_doc(&[], None, None, Some("chaff_cutter"), None, None, None);
+        let svc_soc_filter = build_record_filter_doc(
+            &[],
+            Some(&society_id),
+            None,
+            Some("chaff_cutter"),
+            None,
+            None,
+            None,
+        );
+        let cat_filter = build_record_filter_doc(
+            &[],
+            None,
+            None,
+            None,
+            Some("Loans & Financial"),
+            None,
+            None,
+        );
+        let search_filter = build_record_filter_doc(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("UniqueNeedleProducer"),
+        );
+
+        let agg_cases: Vec<(&str, Document, Option<Document>, i64)> = vec![
+            ("service=chaff_cutter (default)", svc_filter.clone(), None, 30),
+            ("service=chaff_cutter (ci sort)", svc_filter.clone(), Some(ci_collation.clone()), 30),
+            ("society+service (default)", svc_soc_filter.clone(), None, 20),
+            ("society+service (ci sort)", svc_soc_filter, Some(ci_collation.clone()), 20),
+            ("category=Loans & Financial (default)", cat_filter.clone(), None, 40),
+            ("category=Loans & Financial (ci sort)", cat_filter.clone(), Some(ci_collation.clone()), 40),
+            ("search=UniqueNeedleProducer (default)", search_filter.clone(), None, 10),
+            ("search=UniqueNeedleProducer (ci sort)", search_filter.clone(), Some(ci_collation), 10),
+        ];
+
+        for (label, filter, collation, max_examined) in agg_cases {
+            let mut cmd = doc! {
+                "aggregate": "records_thirumanagalam",
+                "pipeline": [
+                    { "$match": filter },
+                    { "$limit": 25_i64 }
+                ],
+                "cursor": {}
+            };
+            if let Some(c) = collation {
+                cmd.insert("collation", c);
+            }
+            let explain = db
+                .run_command(doc! { "explain": cmd, "verbosity": "executionStats" })
+                .await
+                .unwrap_or_else(|e| panic!("explain failed for {label}: {e}"));
+            let mut stages = Vec::new();
+            collect_stages(&Bson::Document(explain.clone()), &mut stages);
+            assert!(
+                stages.iter().any(|s| s == "IXSCAN"),
+                "expected IXSCAN for {label}, got stages={stages:?}"
+            );
+            assert!(
+                !stages.iter().any(|s| s == "COLLSCAN"),
+                "unexpected COLLSCAN for {label}, got stages={stages:?}"
+            );
+            let examined = extract_docs_examined(&explain);
+            assert!(
+                examined >= 0 && examined <= max_examined,
+                "expected totalDocsExamined <= {max_examined} for {label}, got {examined}"
+            );
+        }
+
+        // Export find + sort({ sl_no: 1 }) explain checks
+        for (label, filter, max_examined) in [
+            ("export service=chaff_cutter", svc_filter, 30),
+            ("export category=Loans & Financial", cat_filter, 40),
+            ("export search=UniqueNeedleProducer", search_filter, 10),
+        ] {
+            let explain = db
+                .run_command(doc! {
+                    "explain": {
+                        "find": "records_thirumanagalam",
+                        "filter": filter,
+                        "sort": { "sl_no": 1 }
+                    },
+                    "verbosity": "executionStats"
+                })
+                .await
+                .unwrap_or_else(|e| panic!("export explain failed for {label}: {e}"));
+            let mut stages = Vec::new();
+            collect_stages(&Bson::Document(explain.clone()), &mut stages);
+            assert!(
+                stages.iter().any(|s| s == "IXSCAN"),
+                "expected IXSCAN for {label}, got stages={stages:?}"
+            );
+            assert!(
+                !stages.iter().any(|s| s == "COLLSCAN"),
+                "unexpected COLLSCAN for {label}, got stages={stages:?}"
+            );
+            let examined = extract_docs_examined(&explain);
+            assert!(
+                examined >= 0 && examined <= max_examined,
+                "expected totalDocsExamined <= {max_examined} for {label}, got {examined}"
+            );
+        }
+    })
+    .await;
+}
+
 
