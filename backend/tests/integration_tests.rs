@@ -5885,5 +5885,231 @@ async fn test_analytics_and_org_metadata_cache_hits_sharing_and_invalidation() {
     .await;
 }
 
+#[tokio::test]
+async fn test_analytics_sparse_pipeline_custom_schemes_and_edge_cases() {
+    use aavin_membadu_backend::{
+        models::{with_dto_normalization_counter, CustomSchemeDoc},
+        routes::analytics::build_analytics_pipeline,
+        schema::SERVICE_COLUMNS,
+    };
+    use chrono::Utc;
+    use mongodb::bson::{doc, oid::ObjectId, Bson, Document};
+
+    fn pipeline_shape(pipeline: &[Document]) -> (usize, usize, usize) {
+        let facet = pipeline.last().unwrap().get_document("$facet").unwrap();
+        let adoption = facet.get_array("service_adoption").unwrap();
+        let group_doc = adoption
+            .last()
+            .unwrap()
+            .as_document()
+            .unwrap()
+            .get_document("$group")
+            .unwrap();
+        let accumulators = group_doc.keys().filter(|k| k.as_str() != "_id").count();
+        (pipeline.len(), adoption.len(), accumulators)
+    }
+
+    with_test_app(15, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        let before_unscoped = build_analytics_pipeline(None);
+        let before_scoped = build_analytics_pipeline(Some("soc-1"));
+        assert_eq!(pipeline_shape(&before_unscoped), (2, 3, 1));
+        assert_eq!(pipeline_shape(&before_scoped), (3, 3, 1));
+
+        // Capture baseline analytics for thirumanagalam before inserting custom schemes & raw edge docs.
+        let (base_st, _, base_body) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/analytics?village_id=thirumanagalam",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(base_st, StatusCode::OK);
+        let base_members = base_body["total_members"].as_u64().unwrap();
+        let base_milk = base_body["total_milk_liters"].as_f64().unwrap();
+        let base_in_milk = base_body["total_in_milk"].as_u64().unwrap();
+        let base_dry = base_body["total_dry"].as_u64().unwrap();
+        let base_adoption_by_key = |key: &str| -> u64 {
+            base_body["service_adoption"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["key"].as_str() == Some(key))
+                .and_then(|s| s["count"].as_u64())
+                .unwrap_or(0)
+        };
+        let base_cattle_feed = base_adoption_by_key("cattle_feed");
+        let base_mineral_mixture = base_adoption_by_key("mineral_mixture");
+        let base_silage = base_adoption_by_key("silage");
+        let base_fodder_slip = base_adoption_by_key("fodder_slip");
+        let base_registered_soc_members: u64 = base_body["society_breakdown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["members"].as_u64().unwrap())
+            .sum();
+
+        // Add 25 active custom schemes + 1 inactive custom scheme.
+        let now = Utc::now();
+        let mut new_schemes: Vec<CustomSchemeDoc> = (1..=25)
+            .map(|i| CustomSchemeDoc {
+                id: ObjectId::new(),
+                code: format!("REG-CS-{i:02}"),
+                key: format!("custom_reg_{i:02}"),
+                label: format!("Regression Custom Scheme {i:02}"),
+                tamil_label: format!("திட்டம் {i:02}"),
+                category: "Regression Schemes".to_string(),
+                description: String::new(),
+                effective_from: String::new(),
+                active: true,
+                created_by: "test".to_string(),
+                created_at: now,
+                updated_at: now,
+            })
+            .collect();
+        new_schemes.push(CustomSchemeDoc {
+            id: ObjectId::new(),
+            code: "REG-CS-INACTIVE".to_string(),
+            key: "custom_reg_inactive".to_string(),
+            label: "Inactive Regression Scheme".to_string(),
+            tamil_label: "செயலற்ற திட்டம்".to_string(),
+            category: "Regression Schemes".to_string(),
+            description: String::new(),
+            effective_from: String::new(),
+            active: false,
+            created_by: "test".to_string(),
+            created_at: now,
+            updated_at: now,
+        });
+        ctx.db
+            .custom_schemes_collection()
+            .insert_many(&new_schemes)
+            .await
+            .unwrap();
+        ctx.state.cache.invalidate_all();
+
+        // Pipeline BSON stage count and accumulator count must not grow after adding 25+ custom schemes.
+        let after_unscoped = build_analytics_pipeline(None);
+        let after_scoped = build_analytics_pipeline(Some("soc-1"));
+        assert_eq!(after_unscoped, before_unscoped);
+        assert_eq!(after_scoped, before_scoped);
+        assert_eq!(pipeline_shape(&after_unscoped), (2, 3, 1));
+        assert_eq!(pipeline_shape(&after_scoped), (3, 3, 1));
+
+        // Insert raw BSON documents directly into records_thirumanagalam:
+        // 1) Missing society_id + non-string detail values (null, bool, int, double) with received=false
+        //    + received=true with non-string detail + trimmed string detail + inactive scheme key
+        // 2) Unregistered society_id with valid custom scheme
+        let raw_col = ctx
+            .db
+            .database
+            .collection::<Document>("records_thirumanagalam");
+        raw_col
+            .insert_one(doc! {
+                "_id": ObjectId::new(),
+                "village_id": "thirumanagalam",
+                "society_name": "",
+                "society_code": "",
+                "sl_no": 90001_i64,
+                "member_number": "RAW-MISSING-SOC-1",
+                "member_name": "Missing Society Member",
+                "milk_quantity_liters": 1234.5_f64,
+                "milch_animals_in_milk": 5_i32,
+                "milch_animals_dry": 3_i32,
+                "services_count": 2_i32,
+                "services": {
+                    "cattle_feed": { "received": false, "detail": Bson::Null },
+                    "mineral_mixture": { "received": false, "detail": true },
+                    "silage": { "received": false, "detail": 42_i32 },
+                    "fodder_slip": { "received": false, "detail": 12.75_f64 },
+                    "custom_reg_01": { "received": true, "detail": 99_i32 },
+                    "custom_reg_02": { "received": false, "detail": "  valid trimmed detail  " },
+                    "custom_reg_inactive": { "received": true, "detail": "should be ignored" },
+                },
+                "source_sheet": "RawEdgeSheet",
+                "created_by": "test",
+            })
+            .await
+            .unwrap();
+        raw_col
+            .insert_one(doc! {
+                "_id": ObjectId::new(),
+                "village_id": "thirumanagalam",
+                "society_id": "unregistered_soc_999",
+                "society_name": "Unregistered Society",
+                "society_code": "UNREG-999",
+                "sl_no": 90002_i64,
+                "member_number": "RAW-UNREG-SOC-2",
+                "member_name": "Unregistered Society Member",
+                "milk_quantity_liters": 50.25_f64,
+                "milch_animals_in_milk": 2_i32,
+                "milch_animals_dry": 1_i32,
+                "services_count": 1_i32,
+                "services": {
+                    "custom_reg_01": { "received": true },
+                },
+                "source_sheet": "RawEdgeSheet",
+                "created_by": "test",
+            })
+            .await
+            .unwrap();
+
+        let ((st, _, body), norm_count) = with_dto_normalization_counter(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/analytics?village_id=thirumanagalam",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(norm_count, 0);
+
+        // Totals derived from raw society_breakdown must include missing & unregistered society_id docs.
+        assert_eq!(body["total_members"].as_u64().unwrap(), base_members + 2);
+        let expected_milk = ((base_milk + 1234.5 + 50.25) * 100.0).round() / 100.0;
+        assert_eq!(body["total_milk_liters"].as_f64().unwrap(), expected_milk);
+        assert_eq!(body["total_in_milk"].as_u64().unwrap(), base_in_milk + 7);
+        assert_eq!(body["total_dry"].as_u64().unwrap(), base_dry + 4);
+        assert_eq!(body["max_milk_liters"].as_f64().unwrap(), 1234.5);
+
+        // Registered society_breakdown still excludes missing/unregistered societies.
+        let after_registered_soc_members: u64 = body["society_breakdown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["members"].as_u64().unwrap())
+            .sum();
+        assert_eq!(after_registered_soc_members, base_registered_soc_members);
+
+        // Service adoption checks:
+        let adoption = body["service_adoption"].as_array().unwrap();
+        let adoption_count = |key: &str| -> Option<u64> {
+            adoption
+                .iter()
+                .find(|s| s["key"].as_str() == Some(key))
+                .and_then(|s| s["count"].as_u64())
+        };
+        assert!(adoption.len() >= SERVICE_COLUMNS.len() + 25);
+        // Non-string detail values with received=false must NOT be counted as received.
+        assert_eq!(adoption_count("cattle_feed"), Some(base_cattle_feed));
+        assert_eq!(adoption_count("mineral_mixture"), Some(base_mineral_mixture));
+        assert_eq!(adoption_count("silage"), Some(base_silage));
+        assert_eq!(adoption_count("fodder_slip"), Some(base_fodder_slip));
+        // Active custom schemes counted accurately, absent keys default to 0, inactive scheme excluded.
+        assert_eq!(adoption_count("custom_reg_01"), Some(2));
+        assert_eq!(adoption_count("custom_reg_02"), Some(1));
+        assert_eq!(adoption_count("custom_reg_03"), Some(0));
+        assert_eq!(adoption_count("custom_reg_25"), Some(0));
+        assert_eq!(adoption_count("custom_reg_inactive"), None);
+    })
+    .await;
+}
+
+
 
 
