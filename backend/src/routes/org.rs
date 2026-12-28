@@ -12,9 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::AuthUser,
+    cache::{record_bmcs_db_query, record_districts_db_query, record_unions_db_query},
     error::AppError,
     models::{BmcDoc, DistrictDoc, MilkSocietyDoc, UnionDoc, VillageDoc},
-    routes::records::{bson_f64, bson_u64, MULTI_VILLAGE_CONCURRENCY},
+    routes::records::{
+        bson_f64, bson_u64, load_all_villages, load_societies_for_villages,
+        MULTI_VILLAGE_CONCURRENCY,
+    },
     schema::{slugify_key, validate_slug_id},
     AppState,
 };
@@ -101,15 +105,6 @@ pub struct SocietyQuery {
     pub village_id: Option<String>,
 }
 
-async fn load_all_villages(state: &AppState) -> Result<Vec<VillageDoc>, AppError> {
-    let mut out = Vec::new();
-    let mut cur = state.db.villages_collection().find(doc! {}).await?;
-    while let Some(v) = cur.try_next().await? {
-        out.push(v);
-    }
-    Ok(out)
-}
-
 async fn compute_society_stats(
     state: &AppState,
     village_ids: &[String],
@@ -171,52 +166,61 @@ async fn load_scoped_milk_societies(
     if scoped_village_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut filter = Document::new();
-    if scoped_village_ids.len() == 1 {
-        filter.insert("village_id", &scoped_village_ids[0]);
-    } else {
-        filter.insert("village_id", doc! { "$in": scoped_village_ids });
-    }
-    if auth.is_society_user() {
+    let society_filter = if auth.is_society_user() {
         let Some(sid) = auth.society_id.as_deref() else {
             return Ok(Vec::new());
         };
-        filter.insert("society_id", sid);
-    }
+        Some(sid)
+    } else {
+        None
+    };
 
-    let mut societies = Vec::new();
-    let mut s_cur = state.db.milk_societies_collection().find(filter).await?;
-    while let Some(s) = s_cur.try_next().await? {
-        societies.push(s);
-    }
-    societies.sort_by(|a, b| a.village_id.cmp(&b.village_id).then(a.code.cmp(&b.code)));
-    Ok(societies)
+    let societies = load_societies_for_villages(state, scoped_village_ids).await?;
+    Ok(societies
+        .into_iter()
+        .filter(|s| society_filter.is_none_or(|sid| s.society_id == sid))
+        .collect())
 }
 
 async fn load_all_bmcs(state: &AppState) -> Result<Vec<BmcDoc>, AppError> {
+    if let Some(cached) = state.cache.get_bmcs() {
+        return Ok(cached);
+    }
+    record_bmcs_db_query();
     let mut bmcs = Vec::new();
     let mut b_cur = state.db.bmcs_collection().find(doc! {}).await?;
     while let Some(b) = b_cur.try_next().await? {
         bmcs.push(b);
     }
+    state.cache.set_bmcs(bmcs.clone());
     Ok(bmcs)
 }
 
 async fn load_all_unions(state: &AppState) -> Result<Vec<UnionDoc>, AppError> {
+    if let Some(cached) = state.cache.get_unions() {
+        return Ok(cached);
+    }
+    record_unions_db_query();
     let mut unions = Vec::new();
     let mut u_cur = state.db.unions_collection().find(doc! {}).await?;
     while let Some(u) = u_cur.try_next().await? {
         unions.push(u);
     }
+    state.cache.set_unions(unions.clone());
     Ok(unions)
 }
 
 async fn load_all_districts(state: &AppState) -> Result<Vec<DistrictDoc>, AppError> {
+    if let Some(cached) = state.cache.get_districts() {
+        return Ok(cached);
+    }
+    record_districts_db_query();
     let mut districts = Vec::new();
     let mut d_cur = state.db.districts_collection().find(doc! {}).await?;
     while let Some(d) = d_cur.try_next().await? {
         districts.push(d);
     }
+    state.cache.set_districts(districts.clone());
     Ok(districts)
 }
 
