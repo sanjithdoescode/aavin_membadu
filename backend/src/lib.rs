@@ -41,6 +41,50 @@ pub struct AppState {
     pub db: Db,
     pub rate_limiter: LoginRateLimiter,
     pub cache: AppCache,
+    pub heavy_job_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+/// Runs a CPU-intensive closure on Tokio's blocking thread pool while bounding
+/// simultaneous execution via `semaphore`.
+///
+/// The permit is acquired before spawning and moved into the blocking closure so
+/// it stays held for the full lifetime of the CPU task (including across request
+/// cancellation) and is always released when the task completes or panics.
+pub async fn run_heavy_blocking_with_semaphore<F, T>(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    task_name: &'static str,
+    f: F,
+) -> Result<T, AppError>
+where
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| AppError::Internal(format!("{task_name} semaphore closed: {e}")))?;
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("{task_name} task failed: {e}")))?
+}
+
+impl AppState {
+    pub async fn run_heavy_blocking<F, T>(
+        &self,
+        task_name: &'static str,
+        f: F,
+    ) -> Result<T, AppError>
+    where
+        F: FnOnce() -> Result<T, AppError> + Send + 'static,
+        T: Send + 'static,
+    {
+        run_heavy_blocking_with_semaphore(&self.heavy_job_semaphore, task_name, f).await
+    }
 }
 
 pub async fn init_app_state() -> Result<Arc<AppState>, AppError> {
@@ -52,6 +96,7 @@ pub async fn init_app_state_with_config(config: AppConfig) -> Result<Arc<AppStat
     tracing::info!(
         mongodb_db = %config.mongodb_db,
         port = config.port,
+        max_concurrent_heavy_jobs = config.max_concurrent_heavy_jobs,
         "Initializing Aavin Membadu Rust API"
     );
 
@@ -69,12 +114,16 @@ pub async fn init_app_state_with_config(config: AppConfig) -> Result<Arc<AppStat
 
     let rate_limiter =
         LoginRateLimiter::new(config.login_max_attempts, config.login_window_secs);
+    let heavy_job_semaphore = Arc::new(tokio::sync::Semaphore::new(
+        config.max_concurrent_heavy_jobs.max(1),
+    ));
 
     Ok(Arc::new(AppState {
         config,
         db,
         rate_limiter,
         cache: AppCache::new(),
+        heavy_job_semaphore,
     }))
 }
 
@@ -369,5 +418,71 @@ mod tests {
         let replaced = res.headers().get("x-request-id").unwrap().to_str().unwrap();
         assert_ne!(replaced, "bad id with spaces!");
         assert_eq!(replaced.len(), 24);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_heavy_blocking_bounds_concurrency_and_recovers_from_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for idx in 0..6 {
+            let sem = semaphore.clone();
+            let active = active.clone();
+            let max_seen = max_seen.clone();
+            handles.push(tokio::spawn(async move {
+                run_heavy_blocking_with_semaphore(&sem, "test_job", move || {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_seen.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(idx)
+                })
+                .await
+            }));
+        }
+
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.expect("join handle").expect("heavy job ok"));
+        }
+        assert_eq!(results, vec![0, 1, 2, 3, 4, 5]);
+        assert!(
+            max_seen.load(Ordering::SeqCst) <= 2,
+            "concurrency exceeded semaphore limit of 2"
+        );
+        assert_eq!(semaphore.available_permits(), 2);
+
+        // Verify a panic inside spawn_blocking maps to AppError::Internal (500 JSON)
+        // and still releases its semaphore permit.
+        let panic_res: Result<(), AppError> =
+            run_heavy_blocking_with_semaphore(&semaphore, "panic_job", || {
+                panic!("simulated blocking panic");
+            })
+            .await;
+        match panic_res {
+            Err(AppError::Internal(msg)) => {
+                assert!(
+                    msg.contains("panic_job task failed"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected AppError::Internal on panic, got {other:?}"),
+        }
+        assert_eq!(
+            semaphore.available_permits(),
+            2,
+            "semaphore permit must be released after blocking panic"
+        );
+
+        // Subsequent job succeeds normally.
+        let after = run_heavy_blocking_with_semaphore(&semaphore, "recovery_job", || Ok(42))
+            .await
+            .expect("job after panic should succeed");
+        assert_eq!(after, 42);
     }
 }

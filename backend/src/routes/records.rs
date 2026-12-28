@@ -2206,14 +2206,19 @@ pub async fn import_preview(
         .collection::<Document>(&format!("records_{target_village}"));
     let next_sl = fetch_next_sl_no(&col_raw).await?;
 
-    let parsed = parse_spreadsheet_bytes(
-        &filename,
-        &file_bytes,
-        &societies,
-        &default_society,
-        &custom_schemes,
-        next_sl,
-    )?;
+    let parse_filename = filename.clone();
+    let parsed = state
+        .run_heavy_blocking("import_preview", move || {
+            parse_spreadsheet_bytes(
+                &parse_filename,
+                &file_bytes,
+                &societies,
+                &default_society,
+                &custom_schemes,
+                next_sl,
+            )
+        })
+        .await?;
 
     let candidate_numbers: Vec<String> = parsed
         .rows
@@ -2609,14 +2614,20 @@ pub async fn import_commit(
         .collection::<Document>(&format!("records_{target_village}"));
     let next_sl = fetch_next_sl_no(&col_raw).await?;
 
-    let parsed = parse_spreadsheet_bytes(
-        &filename,
-        &file_bytes,
-        &societies,
-        &default_society,
-        &custom_schemes,
-        next_sl,
-    )?;
+    let parse_societies = societies.clone();
+    let parse_default_society = default_society.clone();
+    let parsed = state
+        .run_heavy_blocking("import_commit", move || {
+            parse_spreadsheet_bytes(
+                &filename,
+                &file_bytes,
+                &parse_societies,
+                &parse_default_society,
+                &custom_schemes,
+                next_sl,
+            )
+        })
+        .await?;
 
     let col = state.db.records_collection(&target_village);
     let upsert_existing = mode == "upsert";
@@ -2770,14 +2781,10 @@ async fn load_records_for_export(
     Ok((records, scope_slug))
 }
 
-pub async fn export_csv(
-    auth: AuthUser,
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<ExportQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    let custom_schemes = load_custom_schemes(&state).await?;
-    let (records, scope_slug) =
-        load_records_for_export(&state, &auth, &query, &custom_schemes).await?;
+fn build_records_csv(
+    records: &[MemberRecordDto],
+    custom_schemes: &[CustomSchemeDoc],
+) -> Result<Vec<u8>, AppError> {
     let active_custom: Vec<&CustomSchemeDoc> = custom_schemes.iter().filter(|c| c.active).collect();
 
     let mut wtr = csv::Writer::from_writer(Vec::new());
@@ -2799,7 +2806,7 @@ pub async fn export_csv(
     wtr.write_record(&headers)
         .map_err(|e| AppError::Internal(format!("CSV header write failed: {e}")))?;
 
-    for r in &records {
+    for r in records {
         let mut row: Vec<String> = Vec::with_capacity(headers.len());
         row.push(r.sl_no.to_string());
         row.push(sanitize_spreadsheet_text(&r.member_number));
@@ -2839,6 +2846,23 @@ pub async fn export_csv(
         .into_inner()
         .map_err(|e| AppError::Internal(format!("CSV flush failed: {e}")))?;
     bytes.extend(inner);
+    Ok(bytes)
+}
+
+pub async fn export_csv(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ExportQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let custom_schemes = load_custom_schemes(&state).await?;
+    let (records, scope_slug) =
+        load_records_for_export(&state, &auth, &query, &custom_schemes).await?;
+
+    let bytes = state
+        .run_heavy_blocking("export_csv", move || {
+            build_records_csv(&records, &custom_schemes)
+        })
+        .await?;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8"));
@@ -2851,19 +2875,12 @@ pub async fn export_csv(
     Ok((resp_headers, bytes))
 }
 
-pub async fn export_xlsx(
-    auth: AuthUser,
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<ExportQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    let custom_schemes = load_custom_schemes(&state).await?;
+fn build_records_xlsx(
+    scope_slug: &str,
+    records: &[MemberRecordDto],
+    custom_schemes: &[CustomSchemeDoc],
+) -> Result<Vec<u8>, AppError> {
     let active_custom: Vec<&CustomSchemeDoc> = custom_schemes.iter().filter(|c| c.active).collect();
-
-    let (records, scope_slug) = if query.template.unwrap_or(false) {
-        (Vec::new(), auth.village_id.clone())
-    } else {
-        load_records_for_export(&state, &auth, &query, &custom_schemes).await?
-    };
 
     let mut workbook = Workbook::new();
     let title_fmt = Format::new()
@@ -2884,7 +2901,7 @@ pub async fn export_xlsx(
     let sheet_title = if scope_slug.len() > 28 {
         &scope_slug[..28]
     } else {
-        &scope_slug
+        scope_slug
     };
     ws.set_name(sheet_title)
         .map_err(|e| AppError::Internal(format!("Excel worksheet naming failed: {e}")))?;
@@ -2997,9 +3014,30 @@ pub async fn export_xlsx(
     let _ = ws.set_freeze_panes(2, 3);
     ws.autofit();
 
-    let bytes = workbook
+    workbook
         .save_to_buffer()
-        .map_err(|e| AppError::Internal(format!("Excel generation failed: {e}")))?;
+        .map_err(|e| AppError::Internal(format!("Excel generation failed: {e}")))
+}
+
+pub async fn export_xlsx(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ExportQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let custom_schemes = load_custom_schemes(&state).await?;
+
+    let (records, scope_slug) = if query.template.unwrap_or(false) {
+        (Vec::new(), auth.village_id.clone())
+    } else {
+        load_records_for_export(&state, &auth, &query, &custom_schemes).await?
+    };
+
+    let xlsx_scope_slug = scope_slug.clone();
+    let bytes = state
+        .run_heavy_blocking("export_xlsx", move || {
+            build_records_xlsx(&xlsx_scope_slug, &records, &custom_schemes)
+        })
+        .await?;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
@@ -3032,7 +3070,17 @@ pub async fn export_pdf(
         scope_slug.clone()
     };
 
-    let bytes = build_records_pdf(&scope_title, &auth.username, &records, &custom_schemes);
+    let generated_by = auth.username;
+    let bytes = state
+        .run_heavy_blocking("export_pdf", move || {
+            Ok(build_records_pdf(
+                &scope_title,
+                &generated_by,
+                &records,
+                &custom_schemes,
+            ))
+        })
+        .await?;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
@@ -3845,5 +3893,166 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
         let projected_dto_json =
             serde_json::to_string(&MemberRecordDto::from_doc(decoded_projected, &[])).unwrap();
         assert_eq!(projected_dto_json, full_dto_json);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn heavy_import_export_and_password_hash_do_not_starve_single_worker_runtime() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use axum::{body::Body, http::Request, routing::get, Router};
+        use tower::ServiceExt;
+
+        let now = Utc::now();
+        let society = test_society();
+        let societies = vec![society.clone()];
+
+        // Build a substantial dataset (800 records) so XLSX autofit/compression, PDF
+        // rendering, CSV generation, and XLSX parsing take measurable CPU time.
+        let mut records = Vec::with_capacity(800);
+        for i in 1..=800_i64 {
+            let mut services = BTreeMap::new();
+            services.insert(
+                "kcc_loan".to_string(),
+                ServiceEntry {
+                    received: true,
+                    detail: Some("Rs. 50000".to_string()),
+                },
+            );
+            services.insert(
+                "cattle_feed".to_string(),
+                ServiceEntry {
+                    received: true,
+                    detail: Some("50kg".to_string()),
+                },
+            );
+            let mut doc = MemberRecordDoc {
+                id: ObjectId::new(),
+                village_id: "thirumanagalam".to_string(),
+                society_id: society.society_id.clone(),
+                society_name: society.name.clone(),
+                society_code: society.code.clone(),
+                sl_no: i,
+                member_number: format!("CONC-{i:04}"),
+                member_name: format!("Member Producer {i}"),
+                milk_quantity_liters: 12.5 + (i % 20) as f64,
+                milch_animals_in_milk: 2,
+                milch_animals_dry: 1,
+                services_count: 0,
+                received_services: Vec::new(),
+                search_tokens: Vec::new(),
+                services,
+                source_sheet: "Sheet1".to_string(),
+                remarks: Some("Active member".to_string()),
+                created_by: "admin".to_string(),
+                created_at: now,
+                updated_at: now,
+            };
+            doc.refresh_materialized_fields();
+            records.push(MemberRecordDto::from_doc(doc, &[]));
+        }
+
+        // Pre-build a valid XLSX buffer to feed into parse_spreadsheet_bytes.
+        let sample_xlsx = build_records_xlsx("thirumanagalam", &records, &[])
+            .expect("build sample xlsx");
+        assert!(sample_xlsx.starts_with(b"PK\x03\x04"));
+
+        let health_app = Router::new().route("/api/health", get(|| async { "ok" }));
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(2));
+        let heavy_done = Arc::new(AtomicBool::new(false));
+
+        // Spawn all heavy CPU paths concurrently via the semaphore + spawn_blocking helpers.
+        let heavy_done_flag = heavy_done.clone();
+        let sem_clone = semaphore.clone();
+        let records_csv = records.clone();
+        let records_xlsx = records.clone();
+        let records_pdf = records;
+        let heavy_handle = tokio::spawn(async move {
+            let sem_parse = sem_clone.clone();
+            let sem_csv = sem_clone.clone();
+            let sem_xlsx = sem_clone.clone();
+            let sem_pdf = sem_clone;
+
+            let parse_fut = crate::run_heavy_blocking_with_semaphore(
+                &sem_parse,
+                "test_import_parse",
+                move || {
+                    parse_spreadsheet_bytes(
+                        "upload.xlsx",
+                        &sample_xlsx,
+                        &societies,
+                        &society,
+                        &[],
+                        1,
+                    )
+                },
+            );
+            let csv_fut =
+                crate::run_heavy_blocking_with_semaphore(&sem_csv, "test_export_csv", move || {
+                    build_records_csv(&records_csv, &[])
+                });
+            let xlsx_fut = crate::run_heavy_blocking_with_semaphore(
+                &sem_xlsx,
+                "test_export_xlsx",
+                move || build_records_xlsx("thirumanagalam", &records_xlsx, &[]),
+            );
+            let pdf_fut =
+                crate::run_heavy_blocking_with_semaphore(&sem_pdf, "test_export_pdf", move || {
+                    Ok(build_records_pdf(
+                        "Madurai Union",
+                        "admin",
+                        &records_pdf,
+                        &[],
+                    ))
+                });
+            let hash_fut = crate::auth::hash_password_async("StrongPass@2026".to_string());
+
+            let (parsed, csv_bytes, xlsx_bytes, pdf_bytes, pw_hash) =
+                tokio::try_join!(parse_fut, csv_fut, xlsx_fut, pdf_fut, hash_fut)
+                    .expect("all offloaded heavy jobs must succeed");
+
+            heavy_done_flag.store(true, Ordering::SeqCst);
+            (parsed, csv_bytes, xlsx_bytes, pdf_bytes, pw_hash)
+        });
+
+        // Probe the single-worker async runtime repeatedly while heavy jobs run.
+        let mut health_checks = 0_usize;
+        let mut max_health_latency = Duration::ZERO;
+        while !heavy_done.load(Ordering::SeqCst) {
+            let t0 = Instant::now();
+            let res = health_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(res.status(), StatusCode::OK);
+            max_health_latency = max_health_latency.max(elapsed);
+            health_checks += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let (parsed, csv_bytes, xlsx_bytes, pdf_bytes, pw_hash) =
+            heavy_handle.await.expect("heavy handle join");
+
+        assert_eq!(parsed.rows.len(), 800);
+        assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(xlsx_bytes.starts_with(b"PK\x03\x04"));
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        assert!(pw_hash.starts_with("$argon2"));
+        assert!(
+            health_checks >= 2,
+            "expected multiple health checks to complete while heavy CPU jobs ran, got {health_checks}"
+        );
+        assert!(
+            max_health_latency < Duration::from_millis(250),
+            "single-worker health check stalled for {max_health_latency:?} during heavy CPU jobs"
+        );
+        assert_eq!(semaphore.available_permits(), 2);
     }
 }

@@ -53,6 +53,7 @@ where
         cors_origins: vec!["http://127.0.0.1:5173".to_string()],
         login_max_attempts,
         login_window_secs: 60,
+        max_concurrent_heavy_jobs: aavin_membadu_backend::config::default_max_concurrent_heavy_jobs(),
     };
 
     let state = init_app_state_with_config(config)
@@ -6795,6 +6796,122 @@ async fn bulk_delete_grouped_batches_rbac_validation_and_legacy_parity() {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn concurrent_health_stays_responsive_during_heavy_import_and_exports() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    with_test_app(20, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // Build a 1,500-row XLSX workbook to exercise import_preview parsing on the blocking pool.
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        let _ = ws.write_string(0, 0, "Sl.No");
+        let _ = ws.write_string(0, 1, "Member Number");
+        let _ = ws.write_string(0, 2, "Member Name");
+        let _ = ws.write_string(0, 3, "Milk Qty");
+        let _ = ws.write_string(0, 4, "In Milk");
+        let _ = ws.write_string(0, 5, "Dry");
+        for i in 1..=1500_u32 {
+            let _ = ws.write_number(i, 0, f64::from(i));
+            let _ = ws.write_string(i, 1, format!("CONC-IT-{i:04}"));
+            let _ = ws.write_string(i, 2, format!("Producer Member {i}"));
+            let _ = ws.write_number(i, 3, 14.5);
+            let _ = ws.write_number(i, 4, 2.0);
+            let _ = ws.write_number(i, 5, 1.0);
+        }
+        let xlsx_bytes = wb.save_to_buffer().expect("build test xlsx");
+        let (mp_ct, mp_body) = build_multipart_body("file", "heavy_preview.xlsx", &xlsx_bytes);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = done.clone();
+        let app_heavy = ctx.app.clone();
+        let token_heavy = admin_token.clone();
+
+        let heavy_handle = tokio::spawn(async move {
+            let preview_fut = send_raw(
+                &app_heavy,
+                Method::POST,
+                "/api/records/import/preview?village_id=thirumanagalam",
+                Some(&token_heavy),
+                Some(&mp_ct),
+                mp_body,
+            );
+            let csv_fut = send_raw(
+                &app_heavy,
+                Method::GET,
+                "/api/records/export/csv?village_id=all",
+                Some(&token_heavy),
+                None,
+                Vec::new(),
+            );
+            let xlsx_fut = send_raw(
+                &app_heavy,
+                Method::GET,
+                "/api/records/export/xlsx?village_id=all",
+                Some(&token_heavy),
+                None,
+                Vec::new(),
+            );
+            let pdf_fut = send_raw(
+                &app_heavy,
+                Method::GET,
+                "/api/records/export/pdf?village_id=all",
+                Some(&token_heavy),
+                None,
+                Vec::new(),
+            );
+
+            let (prev_res, csv_res, xlsx_res, pdf_res) =
+                tokio::join!(preview_fut, csv_fut, xlsx_fut, pdf_fut);
+            done_flag.store(true, Ordering::SeqCst);
+            (prev_res, csv_res, xlsx_res, pdf_res)
+        });
+
+        let mut health_ok = 0_usize;
+        let mut max_health_latency = Duration::ZERO;
+        while !done.load(Ordering::SeqCst) {
+            let t0 = Instant::now();
+            let (st, _, _) = send_json(&ctx.app, Method::GET, "/api/health", None, None).await;
+            let elapsed = t0.elapsed();
+            assert_eq!(st, StatusCode::OK);
+            max_health_latency = max_health_latency.max(elapsed);
+            health_ok += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let ((prev_st, _, prev_body), (csv_st, _, csv_body), (xlsx_st, _, xlsx_body), (pdf_st, _, pdf_body)) =
+            heavy_handle.await.expect("heavy tasks joined");
+
+        assert_eq!(prev_st, StatusCode::OK);
+        let prev_json: Value = serde_json::from_slice(&prev_body).expect("preview json");
+        assert_eq!(prev_json["total_rows"].as_u64(), Some(1500));
+
+        assert_eq!(csv_st, StatusCode::OK);
+        assert!(csv_body.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        assert_eq!(xlsx_st, StatusCode::OK);
+        assert!(xlsx_body.starts_with(b"PK\x03\x04"));
+
+        assert_eq!(pdf_st, StatusCode::OK);
+        assert!(pdf_body.starts_with(b"%PDF-"));
+
+        assert!(
+            health_ok >= 1,
+            "expected at least one concurrent /api/health probe during heavy operations"
+        );
+        assert!(
+            max_health_latency < Duration::from_millis(500),
+            "/api/health stalled for {max_health_latency:?} on 1-worker runtime"
+        );
     })
     .await;
 }
