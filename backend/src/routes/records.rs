@@ -28,7 +28,9 @@ use crate::{
         record_custom_schemes_db_query, record_milk_societies_db_query,
         record_village_ids_db_query, record_villages_db_query,
     },
-    db::{case_insensitive_collation, Db},
+    db::{
+        case_insensitive_collation, member_number_existence_projection, record_read_projection, Db,
+    },
     error::AppError,
     models::{
         extract_query_search_tokens, normalize_services_sparse, BulkDeleteRequest, CustomSchemeDoc,
@@ -778,6 +780,28 @@ async fn fetch_village_summary(
     Ok(agg)
 }
 
+fn build_village_page_pipeline(
+    filter: &Document,
+    sort_key: &str,
+    desc: bool,
+    skip: usize,
+    limit: usize,
+) -> Vec<Document> {
+    let sort_stages = build_sort_stages(sort_key, desc);
+    let mut pipeline = Vec::with_capacity(sort_stages.len() + 4);
+
+    if !filter.is_empty() {
+        pipeline.push(doc! { "$match": filter });
+    }
+    pipeline.extend(sort_stages);
+    if skip > 0 {
+        pipeline.push(doc! { "$skip": skip as i64 });
+    }
+    pipeline.push(doc! { "$limit": limit as i64 });
+    pipeline.push(doc! { "$project": record_read_projection() });
+    pipeline
+}
+
 async fn fetch_village_page_docs(
     db: &Db,
     village_id: &str,
@@ -791,17 +815,7 @@ async fn fetch_village_page_docs(
         return Ok(Vec::new());
     }
     let col = db.records_collection(village_id);
-    let sort_stages = build_sort_stages(sort_key, desc);
-    let mut pipeline = Vec::with_capacity(sort_stages.len() + 3);
-
-    if !filter.is_empty() {
-        pipeline.push(doc! { "$match": filter });
-    }
-    pipeline.extend(sort_stages);
-    if skip > 0 {
-        pipeline.push(doc! { "$skip": skip as i64 });
-    }
-    pipeline.push(doc! { "$limit": limit as i64 });
+    let pipeline = build_village_page_pipeline(filter, sort_key, desc, skip, limit);
 
     let mut agg = col.aggregate(pipeline);
     if needs_case_insensitive_collation(sort_key) {
@@ -888,7 +902,10 @@ async fn hydrate_village_docs(
     }
     let expected = ids.len();
     let col = db.records_collection(village_id);
-    let mut cursor = col.find(doc! { "_id": { "$in": ids } }).await?;
+    let mut cursor = col
+        .find(doc! { "_id": { "$in": ids } })
+        .projection(record_read_projection())
+        .await?;
     let mut docs = Vec::with_capacity(expected);
     while let Some(doc) = cursor.try_next().await? {
         docs.push(doc);
@@ -1409,6 +1426,7 @@ async fn find_record_across_scope(
                 let col = db.records_collection(&vid);
                 let doc = col
                     .find_one(doc! { "_id": oid, "village_id": &vid })
+                    .projection(record_read_projection())
                     .await?;
                 Ok::<(String, Option<MemberRecordDoc>), AppError>((vid, doc))
             }
@@ -1484,7 +1502,9 @@ pub async fn create_record(
 
     let col = state.db.records_collection(&target_village_id);
     if col
+        .clone_with_type::<Document>()
         .find_one(doc! { "member_number": &member_number })
+        .projection(member_number_existence_projection())
         .await?
         .is_some()
     {
@@ -1561,7 +1581,9 @@ pub async fn update_record(
     let col = state.db.records_collection(&village_id);
     if existing.member_number != member_number
         && col
+            .clone_with_type::<Document>()
             .find_one(doc! { "member_number": &member_number })
+            .projection(member_number_existence_projection())
             .await?
             .is_some()
     {
@@ -2607,6 +2629,7 @@ pub async fn import_commit(
         for chunk in distinct_member_numbers.chunks(IMPORT_COMMIT_LOOKUP_CHUNK_SIZE) {
             let mut cursor = col
                 .find(doc! { "member_number": { "$in": chunk } })
+                .projection(record_read_projection())
                 .await?;
             while let Some(existing_doc) = cursor.try_next().await? {
                 existing_by_member.insert(existing_doc.member_number.clone(), existing_doc);
@@ -2618,7 +2641,7 @@ pub async fn import_commit(
         for chunk in distinct_member_numbers.chunks(IMPORT_COMMIT_LOOKUP_CHUNK_SIZE) {
             let mut cursor = col_raw
                 .find(doc! { "member_number": { "$in": chunk } })
-                .projection(doc! { "_id": 0, "member_number": 1 })
+                .projection(member_number_existence_projection())
                 .await?;
             while let Some(doc) = cursor.try_next().await? {
                 if let Ok(mn) = doc.get_str("member_number") {
@@ -2726,7 +2749,11 @@ async fn load_records_for_export(
             let filter_doc = filter.clone();
             async move {
                 let col = db.records_collection(&vid);
-                let mut cursor = col.find(filter_doc).sort(doc! { "sl_no": 1 }).await?;
+                let mut cursor = col
+                    .find(filter_doc)
+                    .sort(doc! { "sl_no": 1 })
+                    .projection(record_read_projection())
+                    .await?;
                 let mut chunk = Vec::new();
                 while let Some(doc) = cursor.try_next().await? {
                     chunk.push(MemberRecordDto::from_doc(doc, custom_schemes));
@@ -3712,5 +3739,111 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
         let t2 = SortKeyValue::DateTime(Utc::now());
         assert_eq!(compare_sort_key_values(&t1, &t2, false), Ordering::Less);
         assert_eq!(compare_sort_key_values(&t1, &t2, true), Ordering::Greater);
+    }
+
+    #[test]
+    fn build_village_page_pipeline_projects_exclusions_after_limit() {
+        let expected_proj = record_read_projection();
+        assert_eq!(
+            expected_proj,
+            doc! { "search_tokens": 0, "received_services": 0 }
+        );
+
+        // Unfiltered, no skip: [$sort, $limit, $project]
+        let simple = build_village_page_pipeline(&Document::new(), "sl_no", false, 0, 25);
+        assert_eq!(simple.len(), 3);
+        assert!(simple[0].contains_key("$sort"));
+        assert_eq!(simple[1], doc! { "$limit": 25_i64 });
+        assert_eq!(simple[2], doc! { "$project": expected_proj.clone() });
+
+        // Filtered with skip: [$match, $sort, $skip, $limit, $project]
+        let filter = doc! { "received_services": "kcc_loan" };
+        let filtered = build_village_page_pipeline(&filter, "name", true, 50, 25);
+        assert_eq!(filtered.len(), 5);
+        assert_eq!(filtered[0], doc! { "$match": filter });
+        assert!(filtered[1].contains_key("$sort"));
+        assert_eq!(filtered[2], doc! { "$skip": 50_i64 });
+        assert_eq!(filtered[3], doc! { "$limit": 25_i64 });
+        assert_eq!(filtered[4], doc! { "$project": expected_proj });
+    }
+
+    #[test]
+    fn projected_member_record_doc_deserializes_cleanly_and_produces_identical_dto_json() {
+        let now = Utc::now();
+        let mut services = BTreeMap::new();
+        services.insert(
+            "kcc_loan".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: Some("Rs. 50000".to_string()),
+            },
+        );
+        services.insert(
+            "cattle_feed".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: Some("50kg".to_string()),
+            },
+        );
+        let mut full_doc = MemberRecordDoc {
+            id: ObjectId::new(),
+            village_id: "thirumanagalam".to_string(),
+            society_id: "soc-thm-1".to_string(),
+            society_name: "Thirumanagalam Main".to_string(),
+            society_code: "MD-THM-01".to_string(),
+            sl_no: 42,
+            member_number: "THM-0042".to_string(),
+            member_name: "Murugan Sundaram".to_string(),
+            milk_quantity_liters: 18.75,
+            milch_animals_in_milk: 3,
+            milch_animals_dry: 1,
+            services_count: 0,
+            received_services: Vec::new(),
+            search_tokens: Vec::new(),
+            services,
+            source_sheet: "Sheet1".to_string(),
+            remarks: Some("Active dairy producer".to_string()),
+            created_by: "admin".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        full_doc.refresh_materialized_fields();
+        assert!(!full_doc.search_tokens.is_empty());
+        assert!(!full_doc.received_services.is_empty());
+
+        let full_bson_doc = mongodb::bson::to_document(&full_doc).expect("serialize full doc");
+        let mut projected_bson_doc = full_bson_doc.clone();
+        for excluded_field in record_read_projection().keys() {
+            projected_bson_doc.remove(excluded_field);
+        }
+        assert!(!projected_bson_doc.contains_key("search_tokens"));
+        assert!(!projected_bson_doc.contains_key("received_services"));
+
+        let full_bytes = mongodb::bson::to_vec(&full_bson_doc).expect("full bson bytes");
+        let projected_bytes =
+            mongodb::bson::to_vec(&projected_bson_doc).expect("projected bson bytes");
+        assert!(
+            projected_bytes.len() < full_bytes.len(),
+            "projected BSON ({}) must be smaller than full BSON ({})",
+            projected_bytes.len(),
+            full_bytes.len()
+        );
+
+        let decoded_full: MemberRecordDoc =
+            mongodb::bson::from_slice(&full_bytes).expect("decode full doc");
+        let decoded_projected: MemberRecordDoc =
+            mongodb::bson::from_slice(&projected_bytes).expect("decode projected doc");
+
+        assert!(decoded_projected.search_tokens.is_empty());
+        assert_eq!(decoded_projected.search_tokens.capacity(), 0);
+        assert!(decoded_projected.received_services.is_empty());
+        assert_eq!(decoded_projected.received_services.capacity(), 0);
+        assert_eq!(decoded_projected.services_count, decoded_full.services_count);
+
+        let full_dto_json =
+            serde_json::to_string(&MemberRecordDto::from_doc(decoded_full, &[])).unwrap();
+        let projected_dto_json =
+            serde_json::to_string(&MemberRecordDto::from_doc(decoded_projected, &[])).unwrap();
+        assert_eq!(projected_dto_json, full_dto_json);
     }
 }

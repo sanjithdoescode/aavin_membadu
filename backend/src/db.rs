@@ -26,6 +26,35 @@ pub fn case_insensitive_collation() -> Collation {
         .build()
 }
 
+/// Shared exclusion projection for all `MemberRecordDoc` read queries.
+///
+/// Excludes index-only materialized arrays (`search_tokens` and `received_services`)
+/// that are never exposed in API DTOs or read on read/update/import paths.
+pub fn record_read_projection() -> Document {
+    doc! {
+        "search_tokens": 0,
+        "received_services": 0,
+    }
+}
+
+/// Index-covered projection for duplicate `member_number` existence checks
+/// backed by the unique `{ "member_number": 1 }` index.
+pub fn member_number_existence_projection() -> Document {
+    doc! {
+        "_id": 0,
+        "member_number": 1,
+    }
+}
+
+/// Index-covered projection for society-record existence checks
+/// backed by the `{ "society_id": 1 }` index.
+pub fn society_id_existence_projection() -> Document {
+    doc! {
+        "_id": 0,
+        "society_id": 1,
+    }
+}
+
 #[derive(Clone)]
 pub struct Db {
     pub client: Client,
@@ -85,6 +114,11 @@ impl Db {
 
     /// Physical per-village collection so every village's database records stay strictly isolated.
     pub fn records_collection(&self, village_id: &str) -> Collection<MemberRecordDoc> {
+        self.database.collection(&format!("records_{village_id}"))
+    }
+
+    /// Raw BSON `Document` view of a village's records collection for index-covered existence checks.
+    pub fn records_raw_collection(&self, village_id: &str) -> Collection<Document> {
         self.database.collection(&format!("records_{village_id}"))
     }
 
@@ -501,5 +535,27 @@ impl Db {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_read_projection_excludes_index_only_arrays() {
+        let proj = record_read_projection();
+        assert_eq!(proj.len(), 2);
+        assert_eq!(proj.get_i32("search_tokens").ok(), Some(0));
+        assert_eq!(proj.get_i32("received_services").ok(), Some(0));
+    }
+
+    #[test]
+    fn existence_projections_return_single_indexed_field_without_id() {
+        let member_proj = member_number_existence_projection();
+        assert_eq!(member_proj, doc! { "_id": 0, "member_number": 1 });
+
+        let society_proj = society_id_existence_projection();
+        assert_eq!(society_proj, doc! { "_id": 0, "society_id": 1 });
     }
 }
