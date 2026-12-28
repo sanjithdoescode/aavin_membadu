@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     auth::AuthUser,
     cache::{record_bmcs_db_query, record_districts_db_query, record_unions_db_query},
+    db::society_id_existence_projection,
     error::AppError,
     models::{BmcDoc, DistrictDoc, MilkSocietyDoc, UnionDoc, VillageDoc},
     routes::records::{
@@ -819,9 +820,10 @@ pub async fn delete_society(
         ));
     }
 
-    let rec_col = state.db.records_collection(&soc.village_id);
+    let rec_col = state.db.records_raw_collection(&soc.village_id);
     if rec_col
         .find_one(doc! { "society_id": &society_id })
+        .projection(society_id_existence_projection())
         .await?
         .is_some()
     {
