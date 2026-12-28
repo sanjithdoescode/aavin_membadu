@@ -8,8 +8,8 @@ use crate::{
     db::Db,
     error::AppError,
     models::{
-        count_received_services, normalize_services_sparse, BmcDoc, CustomSchemeDoc, DistrictDoc,
-        MemberRecordDoc, MilkSocietyDoc, ServiceEntry, UnionDoc, VillageDoc, VillageUserDoc,
+        normalize_services_sparse, BmcDoc, CustomSchemeDoc, DistrictDoc, MemberRecordDoc,
+        MilkSocietyDoc, ServiceEntry, UnionDoc, VillageDoc, VillageUserDoc,
     },
     schema::{
         DEFAULT_BMCS, DEFAULT_DISTRICT_CODE, DEFAULT_DISTRICT_NAME, DEFAULT_DISTRICT_TAMIL,
@@ -1197,8 +1197,7 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
                     let sl = (idx + 1) as i64;
                     let ts = now - Duration::days((15 - idx) as i64);
                     let services = normalize_services_sparse(Some(svc_map));
-                    let services_count = count_received_services(&services) as u32;
-                    MemberRecordDoc {
+                    let mut doc = MemberRecordDoc {
                         id: ObjectId::new(),
                         village_id: village.id.to_string(),
                         society_id: soc.society_id.to_string(),
@@ -1210,14 +1209,18 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
                         milk_quantity_liters: p.milk,
                         milch_animals_in_milk: p.in_milk,
                         milch_animals_dry: p.dry,
-                        services_count,
+                        services_count: 0,
+                        received_services: Vec::new(),
+                        search_tokens: Vec::new(),
                         services,
                         source_sheet: p.sheet.to_string(),
                         remarks: p.remarks.map(str::to_string),
                         created_by: village.default_username.to_string(),
                         created_at: ts,
                         updated_at: ts,
-                    }
+                    };
+                    doc.refresh_materialized_fields();
+                    doc
                 })
                 .collect();
 
@@ -1235,16 +1238,23 @@ pub async fn run_seed(db: &Db) -> Result<(), AppError> {
                 .find(doc! { "$or": [{ "society_id": { "$exists": false } }, { "society_id": "" }] })
                 .await?;
             let mut idx = 0_usize;
-            while let Some(existing_doc) = cursor.try_next().await? {
+            while let Some(mut existing_doc) = cursor.try_next().await? {
                 let soc = village_socs[idx % village_socs.len()];
+                existing_doc.society_id = soc.society_id.to_string();
+                existing_doc.society_name = soc.name.to_string();
+                existing_doc.society_code = soc.code.to_string();
+                existing_doc.refresh_materialized_fields();
                 records_col
                     .update_one(
                         doc! { "_id": existing_doc.id },
                         doc! {
                             "$set": {
-                                "society_id": soc.society_id,
-                                "society_name": soc.name,
-                                "society_code": soc.code,
+                                "society_id": &existing_doc.society_id,
+                                "society_name": &existing_doc.society_name,
+                                "society_code": &existing_doc.society_code,
+                                "services_count": existing_doc.services_count,
+                                "received_services": &existing_doc.received_services,
+                                "search_tokens": &existing_doc.search_tokens,
                             }
                         },
                     )

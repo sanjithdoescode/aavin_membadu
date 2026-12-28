@@ -1,4 +1,8 @@
-use std::{cell::Cell, collections::BTreeMap, future::Future};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+};
 
 use chrono::{DateTime, Utc};
 use mongodb::bson::oid::ObjectId;
@@ -40,6 +44,185 @@ pub fn count_received_services(services: &BTreeMap<String, ServiceEntry>) -> usi
                     .is_some_and(|d| !d.trim().is_empty())
         })
         .count()
+}
+
+/// Extracts the sorted, deduplicated list of received service keys from a
+/// `MemberRecordDoc::services` map using the exact same semantics as
+/// `normalize_services_sparse` (received == true OR non-whitespace detail).
+pub fn extract_received_services(services: &BTreeMap<String, ServiceEntry>) -> Vec<String> {
+    services
+        .iter()
+        .filter(|(_, entry)| {
+            entry.received
+                || entry
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| !d.trim().is_empty())
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// Maximum number of Unicode characters tokenized per free-text field
+/// (`remarks` or each individual service `detail`) to keep index growth bounded.
+pub const MAX_FREE_TEXT_CHARS: usize = 160;
+/// Maximum number of deduplicated search tokens persisted per member record.
+pub const MAX_SEARCH_TOKENS_PER_RECORD: usize = 256;
+/// Maximum number of search tokens emitted in a MongoDB `$all` query predicate.
+pub const MAX_QUERY_SEARCH_TOKENS: usize = 8;
+
+fn push_text_ngrams(
+    text: &str,
+    max_chars: Option<usize>,
+    tokens: &mut BTreeSet<String>,
+    cap: usize,
+) {
+    if tokens.len() >= cap {
+        return;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let bounded: String = match max_chars {
+        Some(limit) => trimmed.chars().take(limit).collect(),
+        None => trimmed.to_string(),
+    };
+    let lower = bounded.to_lowercase();
+
+    for word in lower.split_whitespace() {
+        let chars: Vec<char> = word.chars().collect();
+        if chars.len() < 3 {
+            continue;
+        }
+        for win in chars.windows(3) {
+            if tokens.len() >= cap {
+                return;
+            }
+            let tok: String = win.iter().collect();
+            tokens.insert(tok);
+        }
+    }
+}
+
+/// Builds deduplicated, bounded normalized search tokens from all 9 searchable
+/// fields: `member_name`, `member_number`, `society_name`, `society_code`,
+/// `village_id`, `sl_no`, `source_sheet`, `remarks`, and received service details.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_search_tokens_from_parts<'a>(
+    member_name: &str,
+    member_number: &str,
+    society_name: &str,
+    society_code: &str,
+    village_id: &str,
+    sl_no: i64,
+    source_sheet: &str,
+    remarks: Option<&str>,
+    service_details: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut tokens = BTreeSet::new();
+    let sl_no_str = sl_no.to_string();
+
+    // Prioritize structured identity fields first (uncapped per field).
+    for field in [
+        member_name,
+        member_number,
+        society_name,
+        society_code,
+        village_id,
+        sl_no_str.as_str(),
+        source_sheet,
+    ] {
+        push_text_ngrams(field, None, &mut tokens, MAX_SEARCH_TOKENS_PER_RECORD);
+    }
+
+    // Free-text remarks and received service details are length-capped per field.
+    if let Some(rem) = remarks {
+        push_text_ngrams(
+            rem,
+            Some(MAX_FREE_TEXT_CHARS),
+            &mut tokens,
+            MAX_SEARCH_TOKENS_PER_RECORD,
+        );
+    }
+
+    for detail in service_details {
+        if tokens.len() >= MAX_SEARCH_TOKENS_PER_RECORD {
+            break;
+        }
+        push_text_ngrams(
+            detail,
+            Some(MAX_FREE_TEXT_CHARS),
+            &mut tokens,
+            MAX_SEARCH_TOKENS_PER_RECORD,
+        );
+    }
+
+    tokens.into_iter().collect()
+}
+
+/// Convenience wrapper over `extract_search_tokens_from_parts` taking a
+/// `BTreeMap<String, ServiceEntry>`.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_search_tokens(
+    member_name: &str,
+    member_number: &str,
+    society_name: &str,
+    society_code: &str,
+    village_id: &str,
+    sl_no: i64,
+    source_sheet: &str,
+    remarks: Option<&str>,
+    services: &BTreeMap<String, ServiceEntry>,
+) -> Vec<String> {
+    let details = services
+        .values()
+        .filter_map(|entry| entry.detail.as_deref())
+        .filter(|d| !d.trim().is_empty());
+    extract_search_tokens_from_parts(
+        member_name,
+        member_number,
+        society_name,
+        society_code,
+        village_id,
+        sl_no,
+        source_sheet,
+        remarks,
+        details,
+    )
+}
+
+/// Extracts normalized trigram index lookup tokens from a user's free-text search query.
+/// Every returned token is guaranteed to appear in `search_tokens` for any
+/// non-truncated document matching the case-insensitive substring query.
+/// Queries containing only 1-2 character words return an empty list so the
+/// caller falls back cleanly to the exact 9-branch verification predicate.
+pub fn extract_query_search_tokens(query: &str) -> Vec<String> {
+    let lower = query.trim().to_lowercase();
+    if lower.is_empty() {
+        return Vec::new();
+    }
+
+    let mut set = BTreeSet::new();
+    for word in lower.split_whitespace() {
+        let chars: Vec<char> = word.chars().collect();
+        if chars.len() >= 3 {
+            for win in chars.windows(3) {
+                set.insert(win.iter().collect::<String>());
+            }
+        }
+    }
+
+    // Prefer digit-bearing trigrams first so MongoDB's `$all` index bound
+    // selection favours more selective keys.
+    let mut tokens: Vec<String> = set.into_iter().collect();
+    tokens.sort_by(|a, b| {
+        let a_has_digit = a.chars().any(|c| c.is_ascii_digit());
+        let b_has_digit = b.chars().any(|c| c.is_ascii_digit());
+        b_has_digit.cmp(&a_has_digit).then_with(|| a.cmp(b))
+    });
+    tokens.truncate(MAX_QUERY_SEARCH_TOKENS);
+    tokens
 }
 
 fn default_role() -> String {
@@ -363,6 +546,10 @@ pub struct MemberRecordDoc {
     pub milch_animals_dry: u32,
     #[serde(default)]
     pub services_count: u32,
+    #[serde(default)]
+    pub received_services: Vec<String>,
+    #[serde(default)]
+    pub search_tokens: Vec<String>,
     pub services: BTreeMap<String, ServiceEntry>,
     pub source_sheet: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,6 +557,26 @@ pub struct MemberRecordDoc {
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl MemberRecordDoc {
+    /// Recomputes `services_count`, `received_services`, and `search_tokens`
+    /// from the document's current fields so every write path stays in sync.
+    pub fn refresh_materialized_fields(&mut self) {
+        self.received_services = extract_received_services(&self.services);
+        self.services_count = self.received_services.len() as u32;
+        self.search_tokens = extract_search_tokens(
+            &self.member_name,
+            &self.member_number,
+            &self.society_name,
+            &self.society_code,
+            &self.village_id,
+            self.sl_no,
+            &self.source_sheet,
+            self.remarks.as_deref(),
+            &self.services,
+        );
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -623,7 +830,7 @@ mod tests {
         let dense_services = normalize_services(Some(dense_input));
         assert_eq!(dense_services.len(), SERVICE_COLUMNS.len());
 
-        let doc = MemberRecordDoc {
+        let mut doc = MemberRecordDoc {
             id: ObjectId::new(),
             village_id: "thirumanagalam".to_string(),
             society_id: "soc-1".to_string(),
@@ -636,6 +843,8 @@ mod tests {
             milch_animals_in_milk: 2,
             milch_animals_dry: 1,
             services_count: 2,
+            received_services: Vec::new(),
+            search_tokens: Vec::new(),
             services: dense_services,
             source_sheet: "Sheet1".to_string(),
             remarks: None,
@@ -643,6 +852,9 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
+        doc.refresh_materialized_fields();
+        assert_eq!(doc.received_services, vec!["cattle_feed", "kcc_loan"]);
+        assert!(!doc.search_tokens.is_empty());
 
         let dto = MemberRecordDto::from_doc(doc, &[]);
         assert_eq!(dto.services.len(), 2);
@@ -652,5 +864,99 @@ mod tests {
         assert_eq!(dto.services["cattle_feed"].detail.as_deref(), Some("10kg"));
         let json = serde_json::to_string(&dto).unwrap();
         assert!(!json.contains("\"received\":false"));
+        assert!(!json.contains("received_services"));
+        assert!(!json.contains("search_tokens"));
+    }
+
+    #[test]
+    fn extract_received_services_matches_sparse_semantics_including_special_keys() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "kcc_loan".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: None,
+            },
+        );
+        map.insert(
+            "cattle_feed".to_string(),
+            ServiceEntry {
+                received: false,
+                detail: Some("  50kg  ".to_string()),
+            },
+        );
+        map.insert(
+            "milk_testing".to_string(),
+            ServiceEntry {
+                received: false,
+                detail: Some("   \t ".to_string()),
+            },
+        );
+        map.insert(
+            "$custom.scheme.v1".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: Some("Special".to_string()),
+            },
+        );
+
+        let keys = extract_received_services(&map);
+        assert_eq!(keys, vec!["$custom.scheme.v1", "cattle_feed", "kcc_loan"]);
+    }
+
+    #[test]
+    fn extract_search_tokens_covers_all_fields_tamil_numeric_and_caps_growth() {
+        let mut services = BTreeMap::new();
+        services.insert(
+            "kcc_loan".to_string(),
+            ServiceEntry {
+                received: true,
+                detail: Some("Rs 50000 சிறப்பு மானியம்".to_string()),
+            },
+        );
+        // Very long detail to verify capping
+        let long_remark = (0..300)
+            .map(|i| format!("word{i:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let tokens = extract_search_tokens(
+            "முருகன் K",
+            "THM-1042",
+            "Thirumanagalam North MPCS",
+            "MD-THM-01",
+            "thirumanagalam",
+            1042,
+            "Sheet-Alpha",
+            Some(&long_remark),
+            &services,
+        );
+
+        // Bounded and deduplicated
+        assert!(tokens.len() <= MAX_SEARCH_TOKENS_PER_RECORD);
+        let unique: BTreeSet<&String> = tokens.iter().collect();
+        assert_eq!(unique.len(), tokens.len());
+
+        // Query tokens for English, Tamil, numeric sl_no, and service detail must all be present
+        for query in [
+            "முருகன்",
+            "1042",
+            "MD-THM-01",
+            "North MPCS",
+            "Alpha",
+            "50000",
+            "சிறப்பு",
+        ] {
+            let q_tokens = extract_query_search_tokens(query);
+            assert!(!q_tokens.is_empty(), "query {query} must produce tokens");
+            for qt in &q_tokens {
+                assert!(
+                    tokens.contains(qt),
+                    "expected token {qt:?} from query {query:?} to be indexed"
+                );
+            }
+        }
+        // Short (<3 char) queries return empty token list so caller falls back cleanly
+        assert!(extract_query_search_tokens("42").is_empty());
     }
 }
