@@ -5324,4 +5324,566 @@ async fn test_explain_ixscan_for_service_category_and_search_filters_and_exports
     .await;
 }
 
+#[tokio::test]
+async fn test_analytics_and_org_metadata_cache_hits_sharing_and_invalidation() {
+    use aavin_membadu_backend::cache::with_cache_query_metrics;
+
+    with_test_app(15, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        // --- 1. GET /api/analytics: cold runs 3 metadata queries, warm runs 0 ---
+        ctx.state.cache.invalidate_all();
+        let ((st_an_cold, _, an_cold_body), m_an_cold) = with_cache_query_metrics(|| {
+            send_json(&ctx.app, Method::GET, "/api/analytics", Some(&admin_token), None)
+        })
+        .await;
+        assert_eq!(st_an_cold, StatusCode::OK);
+        assert_eq!(m_an_cold.villages_db_queries, 1);
+        assert_eq!(m_an_cold.custom_schemes_db_queries, 1);
+        assert_eq!(m_an_cold.milk_societies_db_queries, 1);
+
+        let ((st_an_warm, _, an_warm_body), m_an_warm) = with_cache_query_metrics(|| {
+            send_json(&ctx.app, Method::GET, "/api/analytics", Some(&admin_token), None)
+        })
+        .await;
+        assert_eq!(st_an_warm, StatusCode::OK);
+        assert_eq!(m_an_warm.villages_db_queries, 0);
+        assert_eq!(m_an_warm.village_ids_db_queries, 0);
+        assert_eq!(m_an_warm.custom_schemes_db_queries, 0);
+        assert_eq!(m_an_warm.milk_societies_db_queries, 0);
+        assert_eq!(an_cold_body, an_warm_body);
+
+        // --- 2. GET /api/org/hierarchy: cold runs 5 metadata queries, warm runs 0 ---
+        ctx.state.cache.invalidate_all();
+        let ((st_h_cold, _, h_cold_body), m_h_cold) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/hierarchy",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_h_cold, StatusCode::OK);
+        assert_eq!(m_h_cold.villages_db_queries, 1);
+        assert_eq!(m_h_cold.milk_societies_db_queries, 1);
+        assert_eq!(m_h_cold.bmcs_db_queries, 1);
+        assert_eq!(m_h_cold.unions_db_queries, 1);
+        assert_eq!(m_h_cold.districts_db_queries, 1);
+
+        let ((st_h_warm, _, h_warm_body), m_h_warm) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/hierarchy",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_h_warm, StatusCode::OK);
+        assert_eq!(m_h_warm.villages_db_queries, 0);
+        assert_eq!(m_h_warm.village_ids_db_queries, 0);
+        assert_eq!(m_h_warm.milk_societies_db_queries, 0);
+        assert_eq!(m_h_warm.bmcs_db_queries, 0);
+        assert_eq!(m_h_warm.unions_db_queries, 0);
+        assert_eq!(m_h_warm.districts_db_queries, 0);
+        assert_eq!(h_cold_body, h_warm_body);
+
+        // --- 3. GET /api/org/societies (cold=2, warm=0) & POST /api/org/societies (warm=0 village scan) ---
+        ctx.state.cache.invalidate_all();
+        let ((st_s_cold, _, s_cold_body), m_s_cold) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/societies",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_s_cold, StatusCode::OK);
+        assert_eq!(m_s_cold.villages_db_queries, 1);
+        assert_eq!(m_s_cold.milk_societies_db_queries, 1);
+
+        let ((st_s_warm, _, s_warm_body), m_s_warm) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/societies",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_s_warm, StatusCode::OK);
+        assert_eq!(m_s_warm.villages_db_queries, 0);
+        assert_eq!(m_s_warm.milk_societies_db_queries, 0);
+        assert_eq!(s_cold_body, s_warm_body);
+
+        let ((st_csoc, _, csoc_body), m_csoc) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::POST,
+                "/api/org/societies",
+                Some(&admin_token),
+                Some(json!({
+                    "village_id": "melur",
+                    "code": "MLR-CACHE-99",
+                    "name": "Melur Cache Society"
+                })),
+            )
+        })
+        .await;
+        assert_eq!(st_csoc, StatusCode::CREATED);
+        assert_eq!(
+            m_csoc.villages_db_queries, 0,
+            "warm POST /api/org/societies must resolve villages from AppCache"
+        );
+        assert_eq!(m_csoc.village_ids_db_queries, 0);
+        let new_soc_id = csoc_body["society_id"].as_str().unwrap().to_string();
+
+        // Next read after society creation reloads fresh data and includes the new society
+        let ((st_s_after, _, s_after_body), m_s_after) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/societies?village_id=melur",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_s_after, StatusCode::OK);
+        assert_eq!(m_s_after.villages_db_queries, 1);
+        assert_eq!(m_s_after.milk_societies_db_queries, 1);
+        assert!(
+            s_after_body
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["society_id"].as_str() == Some(new_soc_id.as_str())),
+            "newly created society must appear immediately after cache invalidation"
+        );
+
+        // Delete created society and verify immediate invalidation
+        let (st_dsoc, _, _) = send_json(
+            &ctx.app,
+            Method::DELETE,
+            &format!("/api/org/societies/{new_soc_id}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_dsoc, StatusCode::OK);
+        let ((st_s_del, _, s_del_body), m_s_del) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/societies?village_id=melur",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_s_del, StatusCode::OK);
+        assert_eq!(m_s_del.villages_db_queries, 1);
+        assert_eq!(m_s_del.milk_societies_db_queries, 1);
+        assert!(
+            !s_del_body
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["society_id"].as_str() == Some(new_soc_id.as_str()))
+        );
+
+        // --- 4. Cross-handler village sharing: records.rs <-> analytics.rs <-> org.rs ---
+        ctx.state.cache.invalidate_all();
+        let ((st_rec, _, _), m_rec) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/records?village_id=melur",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_rec, StatusCode::OK);
+        assert_eq!(m_rec.village_ids_db_queries, 1);
+
+        let ((st_an_shared, _, _), m_an_shared) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/analytics?village_id=melur",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_an_shared, StatusCode::OK);
+        assert_eq!(
+            m_an_shared.villages_db_queries, 0,
+            "analytics must reuse villages cached by records.rs"
+        );
+        assert_eq!(
+            m_an_shared.milk_societies_db_queries, 0,
+            "analytics must reuse melur societies cached by records.rs"
+        );
+
+        let ((st_h_shared, _, _), m_h_shared) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/hierarchy",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_h_shared, StatusCode::OK);
+        assert_eq!(
+            m_h_shared.villages_db_queries, 0,
+            "org hierarchy must reuse villages cached by records.rs"
+        );
+
+        // Reverse direction: org hierarchy warms villages & societies -> records.rs hits cache
+        ctx.state.cache.invalidate_all();
+        let ((st_h2, _, _), m_h2) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/hierarchy",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_h2, StatusCode::OK);
+        assert_eq!(m_h2.villages_db_queries, 1);
+
+        let ((st_rec2, _, _), m_rec2) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/records?village_id=melur",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_rec2, StatusCode::OK);
+        assert_eq!(
+            m_rec2.village_ids_db_queries, 0,
+            "records.rs must reuse villages cached by org.rs"
+        );
+        assert_eq!(
+            m_rec2.milk_societies_db_queries, 0,
+            "records.rs must reuse societies cached by org.rs"
+        );
+
+        // --- 5. Post-write invalidation for district, union, BMC, village, and custom scheme ---
+        // District create & delete
+        let (st_cd, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/org/districts",
+            Some(&admin_token),
+            Some(json!({ "code": "CACHE-D1", "name": "Cache District" })),
+        )
+        .await;
+        assert_eq!(st_cd, StatusCode::CREATED);
+        let ((st_hd, _, hd_body), m_hd) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/hierarchy",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_hd, StatusCode::OK);
+        assert_eq!(m_hd.districts_db_queries, 1);
+        assert!(
+            hd_body["districts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"].as_str() == Some("CACHE-D1"))
+        );
+
+        // Union create & delete
+        let (st_cu, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/org/unions",
+            Some(&admin_token),
+            Some(json!({
+                "code": "CACHE-U1",
+                "name": "Cache Union",
+                "district_codes": ["CACHE-D1"]
+            })),
+        )
+        .await;
+        assert_eq!(st_cu, StatusCode::CREATED);
+        let ((st_hu, _, hu_body), m_hu) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/hierarchy",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_hu, StatusCode::OK);
+        assert_eq!(m_hu.unions_db_queries, 1);
+        assert!(
+            hu_body["unions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["code"].as_str() == Some("CACHE-U1"))
+        );
+
+        // BMC create
+        let (st_cb, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/org/bmcs",
+            Some(&admin_token),
+            Some(json!({
+                "code": "CACHE-B1",
+                "name": "Cache BMC",
+                "district_code": "CACHE-D1",
+                "union_code": "CACHE-U1"
+            })),
+        )
+        .await;
+        assert_eq!(st_cb, StatusCode::CREATED);
+        let ((st_hb, _, hb_body), m_hb) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/hierarchy",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_hb, StatusCode::OK);
+        assert_eq!(m_hb.bmcs_db_queries, 1);
+        assert!(
+            hb_body["bmcs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"].as_str() == Some("CACHE-B1"))
+        );
+
+        // Village create
+        let (st_cv, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/org/villages",
+            Some(&admin_token),
+            Some(json!({
+                "id": "cache_test_village",
+                "name": "Cache Test Village",
+                "society_code": "CTV-01",
+                "district_code": "CACHE-D1",
+                "union_code": "CACHE-U1",
+                "bmc_code": "CACHE-B1"
+            })),
+        )
+        .await;
+        assert_eq!(st_cv, StatusCode::CREATED);
+        let ((st_hv, _, hv_body), m_hv) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/hierarchy",
+                Some(&admin_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_hv, StatusCode::OK);
+        assert_eq!(m_hv.villages_db_queries, 1);
+        assert!(
+            hv_body["villages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["id"].as_str() == Some("cache_test_village"))
+        );
+
+        // Custom scheme create -> analytics sees it -> deactivate -> analytics excludes it -> delete
+        let (st_cs, _, cs_body) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/schemes",
+            Some(&admin_token),
+            Some(json!({
+                "code": "CS-AN-CACHE",
+                "label": "Analytics Cache Scheme",
+                "category": "Welfare"
+            })),
+        )
+        .await;
+        assert_eq!(st_cs, StatusCode::CREATED);
+        let cs_id = cs_body["id"].as_str().unwrap().to_string();
+        let cs_key = cs_body["key"].as_str().unwrap().to_string();
+
+        let ((st_an_cs, _, an_cs_body), m_an_cs) = with_cache_query_metrics(|| {
+            send_json(&ctx.app, Method::GET, "/api/analytics", Some(&admin_token), None)
+        })
+        .await;
+        assert_eq!(st_an_cs, StatusCode::OK);
+        assert_eq!(m_an_cs.custom_schemes_db_queries, 1);
+        assert!(
+            an_cs_body["service_adoption"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["key"].as_str() == Some(cs_key.as_str())),
+            "active custom scheme must appear in analytics after invalidation"
+        );
+
+        let (st_cs_upd, _, _) = send_json(
+            &ctx.app,
+            Method::PUT,
+            &format!("/api/schemes/{cs_id}"),
+            Some(&admin_token),
+            Some(json!({
+                "label": "Analytics Cache Scheme",
+                "category": "Welfare",
+                "active": false
+            })),
+        )
+        .await;
+        assert_eq!(st_cs_upd, StatusCode::OK);
+
+        let ((st_an_cs_off, _, an_cs_off_body), m_an_cs_off) = with_cache_query_metrics(|| {
+            send_json(&ctx.app, Method::GET, "/api/analytics", Some(&admin_token), None)
+        })
+        .await;
+        assert_eq!(st_an_cs_off, StatusCode::OK);
+        assert_eq!(m_an_cs_off.custom_schemes_db_queries, 1);
+        assert!(
+            !an_cs_off_body["service_adoption"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["key"].as_str() == Some(cs_key.as_str())),
+            "deactivated custom scheme must be excluded from analytics"
+        );
+
+        let (st_cs_del, _, _) = send_json(
+            &ctx.app,
+            Method::DELETE,
+            &format!("/api/schemes/{cs_id}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_cs_del, StatusCode::OK);
+
+        // --- 6. Role-based scoping parity on warm cache (village_user & society_user) ---
+        let (melur_token, _) = login_as(&ctx.app, "melur", "Aavin@Mlr2026").await;
+        ctx.state.cache.invalidate_all();
+        let ((st_vu_cold, _, vu_an_cold), _) = with_cache_query_metrics(|| {
+            send_json(&ctx.app, Method::GET, "/api/analytics", Some(&melur_token), None)
+        })
+        .await;
+        assert_eq!(st_vu_cold, StatusCode::OK);
+        let ((st_vu_warm, _, vu_an_warm), m_vu_warm) = with_cache_query_metrics(|| {
+            send_json(&ctx.app, Method::GET, "/api/analytics", Some(&melur_token), None)
+        })
+        .await;
+        assert_eq!(st_vu_warm, StatusCode::OK);
+        assert_eq!(m_vu_warm.villages_db_queries, 0);
+        assert_eq!(m_vu_warm.custom_schemes_db_queries, 0);
+        assert_eq!(m_vu_warm.milk_societies_db_queries, 0);
+        assert_eq!(vu_an_cold, vu_an_warm);
+        assert!(
+            vu_an_warm["society_breakdown"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["village_id"].as_str() == Some("melur"))
+        );
+
+        // Cross-village request by village_user still forbidden
+        let (st_vu_forb, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            "/api/analytics?village_id=vadipati",
+            Some(&melur_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_vu_forb, StatusCode::FORBIDDEN);
+
+        // Create society_user under melur's first society and verify warm cache scoping
+        let first_melur_soc = vu_an_warm["society_breakdown"].as_array().unwrap()[0]["society_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st_csu, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/users",
+            Some(&admin_token),
+            Some(json!({
+                "username": "cache_soc_user",
+                "password": "Password@123",
+                "role": "society_user",
+                "village_id": "melur",
+                "society_id": first_melur_soc
+            })),
+        )
+        .await;
+        assert_eq!(st_csu, StatusCode::CREATED);
+        let (soc_token, _) = login_as(&ctx.app, "cache_soc_user", "Password@123").await;
+
+        let ((st_su_an, _, su_an_body), m_su_an) = with_cache_query_metrics(|| {
+            send_json(&ctx.app, Method::GET, "/api/analytics", Some(&soc_token), None)
+        })
+        .await;
+        assert_eq!(st_su_an, StatusCode::OK);
+        assert_eq!(m_su_an.villages_db_queries, 0);
+        assert_eq!(m_su_an.custom_schemes_db_queries, 0);
+        assert_eq!(m_su_an.milk_societies_db_queries, 0);
+        let su_socs = su_an_body["society_breakdown"].as_array().unwrap();
+        assert_eq!(su_socs.len(), 1);
+        assert_eq!(su_socs[0]["society_id"].as_str(), Some(first_melur_soc.as_str()));
+
+        let ((st_su_list, _, su_list_body), m_su_list) = with_cache_query_metrics(|| {
+            send_json(
+                &ctx.app,
+                Method::GET,
+                "/api/org/societies",
+                Some(&soc_token),
+                None,
+            )
+        })
+        .await;
+        assert_eq!(st_su_list, StatusCode::OK);
+        assert_eq!(m_su_list.villages_db_queries, 0);
+        assert_eq!(m_su_list.milk_societies_db_queries, 0);
+        let su_list_arr = su_list_body.as_array().unwrap();
+        assert_eq!(su_list_arr.len(), 1);
+        assert_eq!(
+            su_list_arr[0]["society_id"].as_str(),
+            Some(first_melur_soc.as_str())
+        );
+    })
+    .await;
+}
+
+
 

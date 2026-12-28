@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     auth::AuthUser,
     error::AppError,
-    models::{CustomSchemeDoc, MilkSocietyDoc, VillageDoc},
+    models::{CustomSchemeDoc, MilkSocietyDoc},
     routes::records::{
-        bson_f64, bson_i64, bson_u64, is_safe_dot_key, MULTI_VILLAGE_CONCURRENCY,
+        bson_f64, bson_i64, bson_u64, is_safe_dot_key, load_all_villages, load_custom_schemes,
+        load_societies_for_villages, MULTI_VILLAGE_CONCURRENCY,
     },
     schema::SERVICE_COLUMNS,
     AppState,
@@ -173,63 +174,12 @@ fn service_received_cond(key: &str) -> Document {
     }
 }
 
-async fn load_all_villages(state: &AppState) -> Result<Vec<VillageDoc>, AppError> {
-    let mut cur = state.db.villages_collection().find(doc! {}).await?;
-    let mut villages = Vec::new();
-    while let Some(v) = cur.try_next().await? {
-        villages.push(v);
-    }
-    Ok(villages)
-}
-
 async fn load_active_custom_schemes(state: &AppState) -> Result<Vec<CustomSchemeDoc>, AppError> {
-    let mut cur = state
-        .db
-        .custom_schemes_collection()
-        .find(doc! { "active": true })
-        .await?;
-    let mut schemes = Vec::new();
-    while let Some(cs) = cur.try_next().await? {
-        schemes.push(cs);
-    }
-    schemes.sort_by(|a, b| a.code.cmp(&b.code));
-    Ok(schemes)
-}
-
-async fn load_scoped_societies(
-    state: &AppState,
-    auth: &AuthUser,
-    requested_village: Option<&str>,
-    requested_society: Option<&str>,
-) -> Result<Vec<MilkSocietyDoc>, AppError> {
-    let mut filter = Document::new();
-    if !auth.is_admin() {
-        filter.insert("village_id", &auth.village_id);
-    } else if let Some(v) = requested_village
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all")
-    {
-        filter.insert("village_id", v);
-    }
-
-    if auth.is_society_user() {
-        let Some(sid) = auth.society_id.as_deref() else {
-            return Ok(Vec::new());
-        };
-        filter.insert("society_id", sid);
-    } else if let Some(sf) = requested_society
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all")
-    {
-        filter.insert("society_id", sf);
-    }
-
-    let mut cur = state.db.milk_societies_collection().find(filter).await?;
-    let mut societies = Vec::new();
-    while let Some(s) = cur.try_next().await? {
-        societies.push(s);
-    }
-    Ok(societies)
+    Ok(load_custom_schemes(state)
+        .await?
+        .into_iter()
+        .filter(|cs| cs.active)
+        .collect())
 }
 
 fn build_top_producers_pipeline(society_filter: Option<&str>) -> Vec<Document> {
@@ -439,15 +389,9 @@ pub async fn get_analytics(
     State(state): State<Arc<AppState>>,
     Query(query): Query<AnalyticsQuery>,
 ) -> Result<Json<VillageAnalyticsResponse>, AppError> {
-    let (all_villages, custom_schemes, societies_raw) = tokio::try_join!(
+    let (all_villages, custom_schemes) = tokio::try_join!(
         load_all_villages(&state),
         load_active_custom_schemes(&state),
-        load_scoped_societies(
-            &state,
-            &auth,
-            query.village_id.as_deref(),
-            query.society_id.as_deref(),
-        ),
     )?;
 
     let all_village_ids: Vec<String> = all_villages.iter().map(|v| v.id.clone()).collect();
@@ -460,14 +404,6 @@ pub async fn get_analytics(
         .map(|v| (v.id, v.name))
         .collect();
 
-    let societies: Vec<MilkSocietyDoc> = societies_raw
-        .into_iter()
-        .filter(|s| {
-            scoped_villages.contains(&s.village_id)
-                && society_filter.is_none_or(|sf| s.society_id == sf)
-        })
-        .collect();
-
     let service_keys: Vec<&str> = SERVICE_COLUMNS
         .iter()
         .map(|c| c.key)
@@ -476,33 +412,43 @@ pub async fn get_analytics(
     let base_pipeline = build_analytics_pipeline(society_filter, &service_keys);
     let top_producers_pipeline = build_top_producers_pipeline(society_filter);
 
-    let village_results: Vec<(Option<Document>, Vec<Document>)> =
-        stream::iter(scoped_villages.iter().cloned())
-            .map(|vid| {
-                let db = state.db.database.clone();
-                let facet_pipeline = base_pipeline.clone();
-                let top_pipeline = top_producers_pipeline.clone();
-                async move {
-                    let col = db.collection::<Document>(&format!("records_{vid}"));
-                    let facet_fut = async {
-                        let mut cursor = col.aggregate(facet_pipeline).await?;
-                        let doc = cursor.try_next().await?;
-                        Ok::<Option<Document>, AppError>(doc)
-                    };
-                    let top_fut = async {
-                        let mut cursor = col.aggregate(top_pipeline).await?;
-                        let mut docs = Vec::with_capacity(10);
-                        while let Some(d) = cursor.try_next().await? {
-                            docs.push(d);
-                        }
-                        Ok::<Vec<Document>, AppError>(docs)
-                    };
-                    tokio::try_join!(facet_fut, top_fut)
-                }
-            })
-            .buffered(MULTI_VILLAGE_CONCURRENCY)
-            .try_collect()
-            .await?;
+    let (societies_raw, village_results) = tokio::try_join!(
+        load_societies_for_villages(&state, &scoped_villages),
+        async {
+            stream::iter(scoped_villages.iter().cloned())
+                .map(|vid| {
+                    let db = state.db.database.clone();
+                    let facet_pipeline = base_pipeline.clone();
+                    let top_pipeline = top_producers_pipeline.clone();
+                    async move {
+                        let col = db.collection::<Document>(&format!("records_{vid}"));
+                        let facet_fut = async {
+                            let mut cursor = col.aggregate(facet_pipeline).await?;
+                            let doc = cursor.try_next().await?;
+                            Ok::<Option<Document>, AppError>(doc)
+                        };
+                        let top_fut = async {
+                            let mut cursor = col.aggregate(top_pipeline).await?;
+                            let mut docs = Vec::with_capacity(10);
+                            while let Some(d) = cursor.try_next().await? {
+                                docs.push(d);
+                            }
+                            Ok::<Vec<Document>, AppError>(docs)
+                        };
+                        tokio::try_join!(facet_fut, top_fut)
+                    }
+                })
+                .buffered(MULTI_VILLAGE_CONCURRENCY)
+                .try_collect::<Vec<_>>()
+                .await
+        }
+    )?;
+
+    let mut societies: Vec<MilkSocietyDoc> = societies_raw
+        .into_iter()
+        .filter(|s| society_filter.is_none_or(|sf| s.society_id == sf))
+        .collect();
+    societies.sort_by_key(|s| s.id);
 
     let mut total_members = 0_usize;
     let mut total_milk_liters = 0.0_f64;

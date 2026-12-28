@@ -26,7 +26,7 @@ use crate::{
     auth::AuthUser,
     cache::{
         record_custom_schemes_db_query, record_milk_societies_db_query,
-        record_village_ids_db_query,
+        record_village_ids_db_query, record_villages_db_query,
     },
     db::{case_insensitive_collation, Db},
     error::AppError,
@@ -34,7 +34,7 @@ use crate::{
         extract_query_search_tokens, normalize_services_sparse, BulkDeleteRequest, CustomSchemeDoc,
         ImportCommitResponse, ImportPreviewResponse, ImportRowCandidate, MatchedColumnInfo,
         MemberRecordDoc, MemberRecordDto, MilkSocietyDoc, PaginationMeta, ServiceEntry,
-        UpsertMemberRequest,
+        UpsertMemberRequest, VillageDoc,
     },
     pdf::build_records_pdf,
     schema::{
@@ -193,17 +193,32 @@ pub async fn load_custom_schemes(state: &AppState) -> Result<Vec<CustomSchemeDoc
     Ok(schemes)
 }
 
+pub async fn load_all_villages(state: &AppState) -> Result<Vec<VillageDoc>, AppError> {
+    if let Some(cached) = state.cache.get_villages() {
+        return Ok(cached);
+    }
+    record_villages_db_query();
+    let mut cur = state.db.villages_collection().find(doc! {}).await?;
+    let mut villages = Vec::new();
+    while let Some(v) = cur.try_next().await? {
+        villages.push(v);
+    }
+    state.cache.set_villages(villages.clone());
+    Ok(villages)
+}
+
 pub async fn load_all_village_ids(state: &AppState) -> Result<Vec<String>, AppError> {
     if let Some(cached) = state.cache.get_village_ids() {
         return Ok(cached);
     }
     record_village_ids_db_query();
     let mut cur = state.db.villages_collection().find(doc! {}).await?;
-    let mut ids = Vec::new();
+    let mut villages = Vec::new();
     while let Some(v) = cur.try_next().await? {
-        ids.push(v.id);
+        villages.push(v);
     }
-    state.cache.set_village_ids(ids.clone());
+    let ids: Vec<String> = villages.iter().map(|v| v.id.clone()).collect();
+    state.cache.set_villages(villages);
     Ok(ids)
 }
 
