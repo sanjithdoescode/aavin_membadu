@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use axum::{
     extract::{Query, State},
@@ -13,7 +16,7 @@ use crate::{
     error::AppError,
     models::{CustomSchemeDoc, MilkSocietyDoc},
     routes::records::{
-        bson_f64, bson_i64, bson_u64, is_safe_dot_key, load_all_villages, load_custom_schemes,
+        bson_f64, bson_i64, bson_u64, load_all_villages, load_custom_schemes,
         load_societies_for_villages, MULTI_VILLAGE_CONCURRENCY,
     },
     schema::SERVICE_COLUMNS,
@@ -143,37 +146,6 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// MongoDB aggregation boolean expression matching `normalize_services_with_custom`:
-/// a service is received iff `received == true` or trimmed `detail` is non-empty.
-fn service_received_cond(key: &str) -> Document {
-    let entry_expr = if is_safe_dot_key(key) {
-        Bson::String(format!("$services.{key}"))
-    } else {
-        Bson::Document(doc! {
-            "$getField": {
-                "field": { "$literal": key },
-                "input": { "$ifNull": ["$services", {}] }
-            }
-        })
-    };
-    doc! {
-        "$let": {
-            "vars": { "e": entry_expr },
-            "in": {
-                "$or": [
-                    { "$eq": ["$$e.received", true] },
-                    {
-                        "$and": [
-                            { "$eq": [{ "$type": "$$e.detail" }, "string"] },
-                            { "$ne": [{ "$trim": { "input": "$$e.detail" } }, ""] }
-                        ]
-                    }
-                ]
-            }
-        }
-    }
-}
-
 async fn load_active_custom_schemes(state: &AppState) -> Result<Vec<CustomSchemeDoc>, AppError> {
     Ok(load_custom_schemes(state)
         .await?
@@ -207,7 +179,7 @@ fn build_top_producers_pipeline(society_filter: Option<&str>) -> Vec<Document> {
     pipeline
 }
 
-fn build_analytics_pipeline(society_filter: Option<&str>, service_keys: &[&str]) -> Vec<Document> {
+pub fn build_analytics_pipeline(society_filter: Option<&str>) -> Vec<Document> {
     let mut pipeline = Vec::with_capacity(3);
     if let Some(sf) = society_filter {
         pipeline.push(doc! { "$match": { "society_id": sf } });
@@ -224,30 +196,37 @@ fn build_analytics_pipeline(society_filter: Option<&str>, service_keys: &[&str])
         }
     });
 
-    let mut adoption_group = doc! { "_id": Bson::Null };
-    for (idx, key) in service_keys.iter().enumerate() {
-        adoption_group.insert(
-            format!("s_{idx}"),
-            doc! { "$sum": { "$cond": [service_received_cond(key), 1, 0] } },
-        );
-    }
-
     pipeline.push(doc! {
         "$facet": {
-            "totals": [
+            "service_adoption": [
+                {
+                    "$project": {
+                        "_received": {
+                            "$filter": {
+                                "input": { "$objectToArray": { "$ifNull": ["$services", {}] } },
+                                "as": "s",
+                                "cond": {
+                                    "$or": [
+                                        { "$eq": ["$$s.v.received", true] },
+                                        {
+                                            "$and": [
+                                                { "$eq": [{ "$type": "$$s.v.detail" }, "string"] },
+                                                { "$ne": [{ "$trim": { "input": "$$s.v.detail" } }, ""] }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+                { "$unwind": "$_received" },
                 {
                     "$group": {
-                        "_id": Bson::Null,
-                        "total_members": { "$sum": 1 },
-                        "total_milk_liters": { "$sum": "$milk_quantity_liters" },
-                        "max_milk_liters": { "$max": "$milk_quantity_liters" },
-                        "total_in_milk": { "$sum": "$milch_animals_in_milk" },
-                        "total_dry": { "$sum": "$milch_animals_dry" },
+                        "_id": "$_received.k",
+                        "count": { "$sum": 1 }
                     }
                 }
-            ],
-            "service_adoption": [
-                { "$group": adoption_group }
             ],
             "milk_distribution": [
                 {
@@ -404,12 +383,7 @@ pub async fn get_analytics(
         .map(|v| (v.id, v.name))
         .collect();
 
-    let service_keys: Vec<&str> = SERVICE_COLUMNS
-        .iter()
-        .map(|c| c.key)
-        .chain(custom_schemes.iter().map(|c| c.key.as_str()))
-        .collect();
-    let base_pipeline = build_analytics_pipeline(society_filter, &service_keys);
+    let base_pipeline = build_analytics_pipeline(society_filter);
     let top_producers_pipeline = build_top_producers_pipeline(society_filter);
 
     let (societies_raw, village_results) = tokio::try_join!(
@@ -456,7 +430,7 @@ pub async fn get_analytics(
     let mut total_in_milk = 0_u64;
     let mut total_dry = 0_u64;
 
-    let mut adoption_counts = vec![0_usize; service_keys.len()];
+    let mut adoption_counts: HashMap<String, usize> = HashMap::new();
     let mut milk_bucket_members = [0_usize; 5];
     let mut milk_bucket_sum = [0.0_f64; 5];
     let mut herd_bucket_members = [0_usize; 4];
@@ -468,6 +442,10 @@ pub async fn get_analytics(
     let mut soc_stats: BTreeMap<String, (usize, f64, u64, u64, usize)> = BTreeMap::new();
 
     for (facet_opt, top_docs) in village_results {
+        if let Some(first_top) = top_docs.first() {
+            max_milk_liters = max_milk_liters.max(bson_f64(first_top, "milk_quantity_liters"));
+        }
+
         for p in &top_docs {
             let id = match p.get("_id") {
                 Some(Bson::ObjectId(oid)) => oid.to_hex(),
@@ -493,20 +471,10 @@ pub async fn get_analytics(
             continue;
         };
 
-        if let Some(t) = bson_array_docs(&facet_doc, "totals").into_iter().next() {
-            total_members += bson_u64(t, "total_members") as usize;
-            total_milk_liters += bson_f64(t, "total_milk_liters");
-            max_milk_liters = max_milk_liters.max(bson_f64(t, "max_milk_liters"));
-            total_in_milk += bson_u64(t, "total_in_milk");
-            total_dry += bson_u64(t, "total_dry");
-        }
-
-        if let Some(a) = bson_array_docs(&facet_doc, "service_adoption")
-            .into_iter()
-            .next()
-        {
-            for (idx, slot) in adoption_counts.iter_mut().enumerate() {
-                *slot += bson_u64(a, &format!("s_{idx}")) as usize;
+        for a in bson_array_docs(&facet_doc, "service_adoption") {
+            if let Ok(key) = a.get_str("_id") {
+                *adoption_counts.entry(key.to_string()).or_insert(0) +=
+                    bson_u64(a, "count") as usize;
             }
         }
 
@@ -537,13 +505,24 @@ pub async fn get_analytics(
         }
 
         for sb in bson_array_docs(&facet_doc, "society_breakdown") {
+            let members = bson_u64(sb, "members") as usize;
+            let milk = bson_f64(sb, "total_milk");
+            let in_milk = bson_u64(sb, "in_milk");
+            let dry = bson_u64(sb, "dry");
+            let services_count = bson_u64(sb, "services_count") as usize;
+
+            total_members += members;
+            total_milk_liters += milk;
+            total_in_milk += in_milk;
+            total_dry += dry;
+
             let sid = sb.get_str("_id").unwrap_or_default().to_string();
             let entry = soc_stats.entry(sid).or_insert((0, 0.0, 0, 0, 0));
-            entry.0 += bson_u64(sb, "members") as usize;
-            entry.1 += bson_f64(sb, "total_milk");
-            entry.2 += bson_u64(sb, "in_milk");
-            entry.3 += bson_u64(sb, "dry");
-            entry.4 += bson_u64(sb, "services_count") as usize;
+            entry.0 += members;
+            entry.1 += milk;
+            entry.2 += in_milk;
+            entry.3 += dry;
+            entry.4 += services_count;
         }
     }
 
@@ -563,8 +542,8 @@ pub async fn get_analytics(
     let mut service_adoption = Vec::with_capacity(SERVICE_COLUMNS.len() + custom_schemes.len());
     let mut cat_map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
 
-    for (idx, svc) in SERVICE_COLUMNS.iter().enumerate() {
-        let count = adoption_counts[idx];
+    for svc in SERVICE_COLUMNS {
+        let count = adoption_counts.get(svc.key).copied().unwrap_or(0);
         total_service_allocations += count;
         let percentage = if total_members > 0 {
             (count as f64 / total_members as f64) * 100.0
@@ -587,9 +566,8 @@ pub async fn get_analytics(
         entry.1 += count;
     }
 
-    let core_len = SERVICE_COLUMNS.len();
     for (idx, cs) in custom_schemes.iter().enumerate() {
-        let count = adoption_counts[core_len + idx];
+        let count = adoption_counts.get(&cs.key).copied().unwrap_or(0);
         total_service_allocations += count;
         let percentage = if total_members > 0 {
             (count as f64 / total_members as f64) * 100.0
@@ -774,12 +752,36 @@ mod tests {
 
     #[test]
     fn analytics_pipeline_uses_persisted_services_count_and_separates_top_producers() {
-        let facet_pipeline = build_analytics_pipeline(Some("soc-1"), &["cattle_feed", "kcc_loan"]);
+        let facet_pipeline = build_analytics_pipeline(Some("soc-1"));
+        assert_eq!(facet_pipeline.len(), 3);
         let facet_json = serde_json::to_string(&facet_pipeline).unwrap();
-        assert!(!facet_json.contains("$objectToArray"));
+        assert!(!facet_json.contains("\"totals\""));
+        assert!(!facet_json.contains("\"s_0\""));
+        assert!(!facet_json.contains("\"s_1\""));
         assert!(!facet_json.contains("_services_count"));
         assert!(!facet_json.contains("\"top_producers\""));
-        assert!(facet_json.contains("\"$services_count\""));
+
+        let facet_doc = facet_pipeline
+            .last()
+            .unwrap()
+            .get_document("$facet")
+            .unwrap();
+        assert!(!facet_doc.contains_key("totals"));
+
+        let service_adoption_stages = facet_doc.get_array("service_adoption").unwrap();
+        assert_eq!(service_adoption_stages.len(), 3);
+        let adoption_json = serde_json::to_string(service_adoption_stages).unwrap();
+        assert!(adoption_json.contains("$objectToArray"));
+        assert!(adoption_json.contains("$filter"));
+        assert!(adoption_json.contains("$unwind"));
+        assert!(adoption_json.contains("\"$_received.k\""));
+
+        let society_breakdown_stages = facet_doc.get_array("society_breakdown").unwrap();
+        let society_json = serde_json::to_string(society_breakdown_stages).unwrap();
+        assert!(society_json.contains("\"$services_count\""));
+
+        let unscoped = build_analytics_pipeline(None);
+        assert_eq!(unscoped.len(), 2);
 
         let top_unscoped = build_top_producers_pipeline(None);
         assert_eq!(top_unscoped.len(), 3);

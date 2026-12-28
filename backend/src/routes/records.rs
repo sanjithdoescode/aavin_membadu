@@ -412,10 +412,6 @@ pub(crate) fn received_services_expr() -> Document {
     }
 }
 
-pub(crate) fn is_safe_dot_key(key: &str) -> bool {
-    !key.is_empty() && !key.contains('.') && !key.starts_with('$')
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn build_record_filter_doc(
     custom_schemes: &[CustomSchemeDoc],
