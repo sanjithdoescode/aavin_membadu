@@ -1401,13 +1401,25 @@ async fn find_record_across_scope(
 ) -> Result<(String, MemberRecordDoc), AppError> {
     let all_village_ids = load_all_village_ids(state).await?;
     let scoped_villages = auth.resolve_scope_villages(requested_village, &all_village_ids)?;
-    for vid in scoped_villages {
-        let col = state.db.records_collection(&vid);
-        if let Some(doc) = col
-            .find_one(doc! { "_id": oid, "village_id": &vid })
-            .await?
-        {
-            if auth.is_society_user() && auth.society_id.as_deref() != Some(doc.society_id.as_str()) {
+
+    let mut scans = stream::iter(scoped_villages)
+        .map(|vid| {
+            let db = state.db.clone();
+            async move {
+                let col = db.records_collection(&vid);
+                let doc = col
+                    .find_one(doc! { "_id": oid, "village_id": &vid })
+                    .await?;
+                Ok::<(String, Option<MemberRecordDoc>), AppError>((vid, doc))
+            }
+        })
+        .buffered(MULTI_VILLAGE_CONCURRENCY);
+
+    while let Some((vid, doc_opt)) = scans.try_next().await? {
+        if let Some(doc) = doc_opt {
+            if auth.is_society_user()
+                && auth.society_id.as_deref() != Some(doc.society_id.as_str())
+            {
                 return Err(AppError::Forbidden(
                     "Record belongs to another milk society".to_string(),
                 ));
@@ -1415,6 +1427,7 @@ async fn find_record_across_scope(
             return Ok((vid, doc));
         }
     }
+
     Err(AppError::NotFound(
         "Record not found in your accessible scope".to_string(),
     ))
@@ -1615,39 +1628,123 @@ pub async fn bulk_delete_records(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<BulkDeleteRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let oids: Vec<ObjectId> = payload
-        .ids
-        .iter()
-        .filter_map(|s| ObjectId::parse_str(s).ok())
-        .collect();
+    let village_targets: Vec<(String, Arc<Vec<ObjectId>>)> = if let Some(batches) = payload.batches
+    {
+        if batches.is_empty() {
+            return Err(AppError::BadRequest(
+                "No valid record IDs provided".to_string(),
+            ));
+        }
 
-    if oids.is_empty() {
-        return Err(AppError::BadRequest("No valid record IDs provided".to_string()));
-    }
+        let all_village_ids = load_all_village_ids(&state).await?;
+        let mut merged_order: Vec<String> = Vec::new();
+        let mut merged_by_village: HashMap<String, (Vec<ObjectId>, HashSet<ObjectId>)> =
+            HashMap::new();
 
-    let all_village_ids = load_all_village_ids(&state).await?;
-    let scoped_villages =
-        auth.resolve_scope_villages(payload.village_id.as_deref(), &all_village_ids)?;
-
-    let mut total_deleted = 0_u64;
-    for vid in scoped_villages {
-        let col = state.db.records_collection(&vid);
-        let filter = if auth.is_society_user() {
-            let sid = auth.society_id.as_deref().unwrap_or("");
-            doc! {
-                "_id": { "$in": &oids },
-                "village_id": &vid,
-                "society_id": sid,
+        // Validate every requested village scope before running any database write.
+        for batch in batches {
+            let trimmed_village = batch.village_id.trim();
+            if trimmed_village.is_empty() {
+                return Err(AppError::BadRequest(
+                    "Batch village_id is required".to_string(),
+                ));
             }
-        } else {
-            doc! {
-                "_id": { "$in": &oids },
-                "village_id": &vid,
+            let resolved_villages =
+                auth.resolve_scope_villages(Some(trimmed_village), &all_village_ids)?;
+            let batch_oids: Vec<ObjectId> = batch
+                .ids
+                .iter()
+                .filter_map(|s| ObjectId::parse_str(s).ok())
+                .collect();
+
+            for vid in resolved_villages {
+                let entry = merged_by_village.entry(vid.clone()).or_insert_with(|| {
+                    merged_order.push(vid);
+                    (Vec::new(), HashSet::new())
+                });
+                for oid in &batch_oids {
+                    if entry.1.insert(*oid) {
+                        entry.0.push(*oid);
+                    }
+                }
             }
-        };
-        let res = col.delete_many(filter).await?;
-        total_deleted += res.deleted_count;
-    }
+        }
+
+        let targets: Vec<(String, Arc<Vec<ObjectId>>)> = merged_order
+            .into_iter()
+            .filter_map(|vid| {
+                let (oids, _) = merged_by_village.remove(&vid)?;
+                if oids.is_empty() {
+                    None
+                } else {
+                    Some((vid, Arc::new(oids)))
+                }
+            })
+            .collect();
+
+        if targets.is_empty() {
+            return Err(AppError::BadRequest(
+                "No valid record IDs provided".to_string(),
+            ));
+        }
+
+        targets
+    } else {
+        let oids: Vec<ObjectId> = payload
+            .ids
+            .iter()
+            .filter_map(|s| ObjectId::parse_str(s).ok())
+            .collect();
+
+        if oids.is_empty() {
+            return Err(AppError::BadRequest(
+                "No valid record IDs provided".to_string(),
+            ));
+        }
+
+        let all_village_ids = load_all_village_ids(&state).await?;
+        let scoped_villages =
+            auth.resolve_scope_villages(payload.village_id.as_deref(), &all_village_ids)?;
+        let shared_oids = Arc::new(oids);
+        scoped_villages
+            .into_iter()
+            .map(|vid| (vid, Arc::clone(&shared_oids)))
+            .collect()
+    };
+
+    let society_filter: Option<String> = if auth.is_society_user() {
+        Some(auth.society_id.clone().unwrap_or_default())
+    } else {
+        None
+    };
+
+    let deleted_counts: Vec<u64> = stream::iter(village_targets)
+        .map(|(vid, oids)| {
+            let db = state.db.clone();
+            let society_filter = society_filter.clone();
+            async move {
+                let col = db.records_collection(&vid);
+                let filter = if let Some(sid) = society_filter {
+                    doc! {
+                        "_id": { "$in": oids.as_slice() },
+                        "village_id": &vid,
+                        "society_id": sid,
+                    }
+                } else {
+                    doc! {
+                        "_id": { "$in": oids.as_slice() },
+                        "village_id": &vid,
+                    }
+                };
+                let res = col.delete_many(filter).await?;
+                Ok::<u64, AppError>(res.deleted_count)
+            }
+        })
+        .buffered(MULTI_VILLAGE_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    let total_deleted: u64 = deleted_counts.into_iter().sum();
 
     Ok(Json(serde_json::json!({ "deleted_count": total_deleted })))
 }

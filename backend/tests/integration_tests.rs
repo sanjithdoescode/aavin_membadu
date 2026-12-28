@@ -6242,6 +6242,563 @@ async fn test_analytics_sparse_pipeline_custom_schemes_and_edge_cases() {
     .await;
 }
 
+#[tokio::test]
+async fn find_record_across_scope_concurrent_crud_rbac_and_conflict() {
+    with_test_app(10, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+        let (vil_token, _) = login_as(&ctx.app, "thirumanagalam", "Aavin@Thm2026").await;
+
+        let (_, _, schema) = send_json(&ctx.app, Method::GET, "/api/schema", None, None).await;
+        let villages: Vec<String> = schema["villages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(villages.len() >= 2);
+        let last_village = villages.last().unwrap().clone();
+        let other_village = villages
+            .iter()
+            .find(|v| v.as_str() != "thirumanagalam")
+            .unwrap()
+            .clone();
+
+        let thm_societies: Vec<String> = schema["milk_societies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["village_id"].as_str() == Some("thirumanagalam"))
+            .map(|s| s["society_id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(thm_societies.len() >= 2);
+        let soc_a = thm_societies[0].clone();
+        let soc_b = thm_societies[1].clone();
+
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/users",
+            Some(&admin_token),
+            Some(json!({
+                "username": "scope_soc_a",
+                "password": "SocietyUser@2026",
+                "role": "society_user",
+                "village_id": "thirumanagalam",
+                "society_id": soc_a
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (soc_token, _) = login_as(&ctx.app, "scope_soc_a", "SocietyUser@2026").await;
+
+        // Create two records in the last village (for admin omitted-village lookup + conflict check)
+        let (st, _, rec_last_1) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": last_village,
+                "sl_no": 8001,
+                "member_number": "CONC-LAST-001",
+                "member_name": "Concurrent Last One",
+                "milk_quantity_liters": 12.5,
+                "milch_animals_in_milk": 2,
+                "milch_animals_dry": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{rec_last_1}");
+        let last_id_1 = rec_last_1["id"].as_str().unwrap().to_string();
+        let orig_created_by = rec_last_1["created_by"].as_str().unwrap().to_string();
+        let orig_created_at = rec_last_1["created_at"].as_str().unwrap().to_string();
+
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": last_village,
+                "sl_no": 8002,
+                "member_number": "CONC-LAST-002",
+                "member_name": "Concurrent Last Two",
+                "milk_quantity_liters": 10.0,
+                "milch_animals_in_milk": 1,
+                "milch_animals_dry": 0
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Admin GET without village_id finds record in last village
+        let (st, _, fetched) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{last_id_1}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(fetched["village_id"].as_str(), Some(last_village.as_str()));
+        assert_eq!(fetched["member_number"].as_str(), Some("CONC-LAST-001"));
+
+        // Admin PUT without village_id preserves conflict check on duplicate member_number
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::PUT,
+            &format!("/api/records/{last_id_1}"),
+            Some(&admin_token),
+            Some(json!({
+                "sl_no": 8001,
+                "member_number": "CONC-LAST-002",
+                "member_name": "Conflict Attempt",
+                "milk_quantity_liters": 15.0,
+                "milch_animals_in_milk": 2,
+                "milch_animals_dry": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // Admin PUT without village_id succeeds and preserves created_by & created_at
+        let (st, _, updated) = send_json(
+            &ctx.app,
+            Method::PUT,
+            &format!("/api/records/{last_id_1}"),
+            Some(&admin_token),
+            Some(json!({
+                "sl_no": 8001,
+                "member_number": "CONC-LAST-001",
+                "member_name": "Concurrent Last Updated",
+                "milk_quantity_liters": 18.75,
+                "milch_animals_in_milk": 3,
+                "milch_animals_dry": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{updated}");
+        assert_eq!(updated["member_name"].as_str(), Some("Concurrent Last Updated"));
+        assert_eq!(updated["created_by"].as_str(), Some(orig_created_by.as_str()));
+        assert_eq!(updated["created_at"].as_str(), Some(orig_created_at.as_str()));
+
+        // Create records in thirumanagalam under soc_a and soc_b
+        let (st, _, rec_soc_a) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": "thirumanagalam",
+                "society_id": soc_a,
+                "sl_no": 8003,
+                "member_number": "CONC-SOCA-001",
+                "member_name": "Soc A Member",
+                "milk_quantity_liters": 9.0,
+                "milch_animals_in_milk": 1,
+                "milch_animals_dry": 0
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let soc_a_id = rec_soc_a["id"].as_str().unwrap().to_string();
+
+        let (st, _, rec_soc_b) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": "thirumanagalam",
+                "society_id": soc_b,
+                "sl_no": 8004,
+                "member_number": "CONC-SOCB-001",
+                "member_name": "Soc B Member",
+                "milk_quantity_liters": 9.0,
+                "milch_animals_in_milk": 1,
+                "milch_animals_dry": 0
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let soc_b_id = rec_soc_b["id"].as_str().unwrap().to_string();
+
+        // Village user: own village OK, explicit other village 403, omitted village for other-village doc 404
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{soc_a_id}"),
+            Some(&vil_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{last_id_1}?village_id={other_village}"),
+            Some(&vil_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        if last_village != "thirumanagalam" {
+            let (st, _, _) = send_json(
+                &ctx.app,
+                Method::GET,
+                &format!("/api/records/{last_id_1}"),
+                Some(&vil_token),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+        }
+
+        // Society user: own society OK, other society same village 403, other village 403, missing 404
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{soc_a_id}"),
+            Some(&soc_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{soc_b_id}"),
+            Some(&soc_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{soc_a_id}?village_id={other_village}"),
+            Some(&soc_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let missing_oid = mongodb::bson::oid::ObjectId::new().to_hex();
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{missing_oid}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Admin DELETE without village_id removes the record in last_village
+        let (st, _, del_res) = send_json(
+            &ctx.app,
+            Method::DELETE,
+            &format!("/api/records/{last_id_1}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(del_res["deleted"].as_bool(), Some(true));
+
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{last_id_1}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bulk_delete_grouped_batches_rbac_validation_and_legacy_parity() {
+    with_test_app(10, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+        let (vil_token, _) = login_as(&ctx.app, "thirumanagalam", "Aavin@Thm2026").await;
+
+        let (_, _, schema) = send_json(&ctx.app, Method::GET, "/api/schema", None, None).await;
+        let villages: Vec<String> = schema["villages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(villages.len() >= 3);
+        let v1 = "thirumanagalam".to_string();
+        let v2 = villages.iter().find(|v| **v != v1).unwrap().clone();
+        let v3 = villages
+            .iter()
+            .find(|v| **v != v1 && **v != v2)
+            .unwrap()
+            .clone();
+
+        let thm_societies: Vec<String> = schema["milk_societies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["village_id"].as_str() == Some(v1.as_str()))
+            .map(|s| s["society_id"].as_str().unwrap().to_string())
+            .collect();
+        let soc_a = thm_societies[0].clone();
+        let soc_b = thm_societies[1].clone();
+
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/users",
+            Some(&admin_token),
+            Some(json!({
+                "username": "bulk_soc_a",
+                "password": "SocietyUser@2026",
+                "role": "society_user",
+                "village_id": v1,
+                "society_id": soc_a
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (soc_token, _) = login_as(&ctx.app, "bulk_soc_a", "SocietyUser@2026").await;
+
+        // Helper to create a record and return its id
+        let create_rec = |app: Router,
+                          token: String,
+                          village: String,
+                          society: Option<String>,
+                          num: String| async move {
+            let mut body = json!({
+                "village_id": village,
+                "sl_no": 9001,
+                "member_number": num,
+                "member_name": format!("Bulk Member {num}"),
+                "milk_quantity_liters": 11.0,
+                "milch_animals_in_milk": 1,
+                "milch_animals_dry": 0
+            });
+            if let Some(s) = society {
+                body["society_id"] = Value::String(s);
+            }
+            let (st, _, created) = send_json(
+                &app,
+                Method::POST,
+                "/api/records",
+                Some(&token),
+                Some(body),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{created}");
+            created["id"].as_str().unwrap().to_string()
+        };
+
+        let id_v1_a1 = create_rec(
+            ctx.app.clone(),
+            admin_token.clone(),
+            v1.clone(),
+            Some(soc_a.clone()),
+            "BD-V1-A1".to_string(),
+        )
+        .await;
+        let id_v1_a2 = create_rec(
+            ctx.app.clone(),
+            admin_token.clone(),
+            v1.clone(),
+            Some(soc_a.clone()),
+            "BD-V1-A2".to_string(),
+        )
+        .await;
+        let id_v1_b1 = create_rec(
+            ctx.app.clone(),
+            admin_token.clone(),
+            v1.clone(),
+            Some(soc_b.clone()),
+            "BD-V1-B1".to_string(),
+        )
+        .await;
+        let id_v2_1 = create_rec(
+            ctx.app.clone(),
+            admin_token.clone(),
+            v2.clone(),
+            None,
+            "BD-V2-1".to_string(),
+        )
+        .await;
+        let id_v2_2 = create_rec(
+            ctx.app.clone(),
+            admin_token.clone(),
+            v2.clone(),
+            None,
+            "BD-V2-2".to_string(),
+        )
+        .await;
+        let id_v3_1 = create_rec(
+            ctx.app.clone(),
+            admin_token.clone(),
+            v3.clone(),
+            None,
+            "BD-V3-1".to_string(),
+        )
+        .await;
+
+        // 1. Admin grouped request with an unknown village rejects with 400 and deletes ZERO records
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records/bulk-delete",
+            Some(&admin_token),
+            Some(json!({
+                "batches": [
+                    { "village_id": v1, "ids": [id_v1_a1] },
+                    { "village_id": "nonexistent_village_xyz", "ids": [id_v2_1] }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{id_v1_a1}?village_id={v1}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "valid batch must remain untouched after 400");
+
+        // 2. Village user grouped request including another village rejects with 403 and deletes ZERO records
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records/bulk-delete",
+            Some(&vil_token),
+            Some(json!({
+                "batches": [
+                    { "village_id": v1, "ids": [id_v1_a1] },
+                    { "village_id": v2, "ids": [id_v2_1] }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{id_v1_a1}?village_id={v1}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "own-village batch must remain untouched after 403");
+
+        // 3. Society user grouped request including another village rejects with 403 and deletes ZERO records
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records/bulk-delete",
+            Some(&soc_token),
+            Some(json!({
+                "batches": [
+                    { "village_id": v1, "ids": [id_v1_a1] },
+                    { "village_id": v2, "ids": [id_v2_1] }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 4. Society user grouped request in own village with IDs from both societies deletes ONLY own society
+        let (st, _, res) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records/bulk-delete",
+            Some(&soc_token),
+            Some(json!({
+                "batches": [
+                    { "village_id": v1, "ids": [id_v1_a1, id_v1_b1] }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert_eq!(res["deleted_count"].as_u64(), Some(1));
+
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{id_v1_a1}?village_id={v1}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::GET,
+            &format!("/api/records/{id_v1_b1}?village_id={v1}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "other society record must not be deleted");
+
+        // 5. Admin grouped request across multiple villages with duplicate village entries merges and deletes all
+        let (st, _, res) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records/bulk-delete",
+            Some(&admin_token),
+            Some(json!({
+                "batches": [
+                    { "village_id": v1, "ids": [id_v1_a2] },
+                    { "village_id": v2, "ids": [id_v2_1] },
+                    { "village_id": v1, "ids": [id_v1_b1, id_v1_a2] }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert_eq!(res["deleted_count"].as_u64(), Some(3));
+
+        // 6. Legacy mode ({ ids, village_id }) without village_id deletes across all scoped villages concurrently
+        let (st, _, res) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records/bulk-delete",
+            Some(&admin_token),
+            Some(json!({
+                "ids": [id_v2_2, id_v3_1]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert_eq!(res["deleted_count"].as_u64(), Some(2));
+
+        // 7. Empty batches returns 400 Bad Request
+        let (st, _, _) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records/bulk-delete",
+            Some(&admin_token),
+            Some(json!({ "batches": [] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    })
+    .await;
+}
+
 
 
 
