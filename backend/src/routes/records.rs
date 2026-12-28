@@ -319,7 +319,7 @@ pub(crate) const MULTI_VILLAGE_CONCURRENCY: usize = 8;
 const IMPORT_PREVIEW_IN_CHUNK_SIZE: usize = 5_000;
 const IMPORT_COMMIT_LOOKUP_CHUNK_SIZE: usize = 1_000;
 const IMPORT_COMMIT_INSERT_BATCH_SIZE: usize = 500;
-const IMPORT_COMMIT_REPLACE_CONCURRENCY: usize = 16;
+const IMPORT_COMMIT_REPLACE_BATCH_SIZE: usize = 500;
 
 fn escape_regex(input: &str) -> String {
     let mut escaped = String::with_capacity(input.len() + 8);
@@ -2152,7 +2152,13 @@ struct ValidatedImportRow {
     member_name: String,
 }
 
+enum ExistingImportMembers {
+    Upsert(HashMap<String, MemberRecordDoc>),
+    Skip(HashSet<String>),
+}
+
 enum StagedImportRecord {
+    ExistingSkipped,
     ExistingUnchanged(MemberRecordDoc),
     Replace(MemberRecordDoc),
     Insert(MemberRecordDoc),
@@ -2202,19 +2208,31 @@ fn validate_import_rows(
 #[allow(clippy::too_many_arguments)]
 fn stage_import_commit_rows(
     valid_rows: Vec<ValidatedImportRow>,
-    existing_by_member: HashMap<String, MemberRecordDoc>,
+    existing_members: ExistingImportMembers,
     auth: &AuthUser,
     target_village: &str,
     societies: &[MilkSocietyDoc],
     default_society: &MilkSocietyDoc,
-    upsert_existing: bool,
     now: chrono::DateTime<Utc>,
     initial_skipped: usize,
 ) -> StagedImportPlan {
-    let mut staged: HashMap<String, StagedImportRecord> = existing_by_member
-        .into_iter()
-        .map(|(k, v)| (k, StagedImportRecord::ExistingUnchanged(v)))
-        .collect();
+    let (upsert_existing, mut staged): (bool, HashMap<String, StagedImportRecord>) =
+        match existing_members {
+            ExistingImportMembers::Upsert(existing_by_member) => (
+                true,
+                existing_by_member
+                    .into_iter()
+                    .map(|(k, v)| (k, StagedImportRecord::ExistingUnchanged(v)))
+                    .collect(),
+            ),
+            ExistingImportMembers::Skip(existing_numbers) => (
+                false,
+                existing_numbers
+                    .into_iter()
+                    .map(|k| (k, StagedImportRecord::ExistingSkipped))
+                    .collect(),
+            ),
+        };
 
     let mut inserted = 0_usize;
     let mut updated = 0_usize;
@@ -2244,6 +2262,10 @@ fn stage_import_commit_rows(
                 StagedImportRecord::ExistingUnchanged(doc)
                 | StagedImportRecord::Replace(doc)
                 | StagedImportRecord::Insert(doc) => doc,
+                StagedImportRecord::ExistingSkipped => {
+                    skipped += 1;
+                    continue;
+                }
             };
             if auth.is_society_user()
                 && auth.society_id.as_deref() != Some(prev.society_id.as_str())
@@ -2278,7 +2300,9 @@ fn stage_import_commit_rows(
             updated_doc.refresh_materialized_fields();
             match entry {
                 StagedImportRecord::Insert(doc) => *doc = updated_doc,
-                StagedImportRecord::ExistingUnchanged(_) | StagedImportRecord::Replace(_) => {
+                StagedImportRecord::ExistingUnchanged(_)
+                | StagedImportRecord::Replace(_)
+                | StagedImportRecord::ExistingSkipped => {
                     *entry = StagedImportRecord::Replace(updated_doc);
                 }
             }
@@ -2319,7 +2343,7 @@ fn stage_import_commit_rows(
         match entry {
             StagedImportRecord::Insert(doc) => to_insert.push(doc),
             StagedImportRecord::Replace(doc) => to_replace.push(doc),
-            StagedImportRecord::ExistingUnchanged(_) => {}
+            StagedImportRecord::ExistingUnchanged(_) | StagedImportRecord::ExistingSkipped => {}
         }
     }
 
@@ -2330,6 +2354,56 @@ fn stage_import_commit_rows(
         updated,
         skipped,
     }
+}
+
+fn build_replace_update_command(
+    collection_name: &str,
+    docs: &[MemberRecordDoc],
+) -> Result<Document, AppError> {
+    let mut updates = Vec::with_capacity(docs.len());
+    for updated_doc in docs {
+        let serialized_doc = mongodb::bson::to_document(updated_doc).map_err(|e| {
+            AppError::Internal(format!(
+                "Failed to serialize replacement record for member '{}': {e}",
+                updated_doc.member_number
+            ))
+        })?;
+        updates.push(doc! {
+            "q": { "_id": updated_doc.id },
+            "u": serialized_doc,
+            "upsert": false,
+            "multi": false,
+        });
+    }
+    Ok(doc! {
+        "update": collection_name,
+        "updates": updates,
+        "ordered": false,
+    })
+}
+
+fn check_update_command_response(
+    response: &Document,
+    collection_name: &str,
+) -> Result<(), AppError> {
+    if let Ok(write_errors) = response.get_array("writeErrors")
+        && !write_errors.is_empty()
+    {
+        return Err(AppError::Internal(format!(
+            "Batched update on '{collection_name}' reported {} write error(s): {write_errors:?}",
+            write_errors.len()
+        )));
+    }
+    if let Some(write_concern_error) = response.get("writeConcernError") {
+        let is_empty = matches!(write_concern_error, Bson::Null)
+            || matches!(write_concern_error, Bson::Document(d) if d.is_empty());
+        if !is_empty {
+            return Err(AppError::Internal(format!(
+                "Batched update on '{collection_name}' reported writeConcernError: {write_concern_error:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub async fn import_commit(
@@ -2431,24 +2505,40 @@ pub async fn import_commit(
 
     let (valid_rows, distinct_member_numbers, invalid_skipped) = validate_import_rows(parsed.rows);
 
-    let mut existing_by_member: HashMap<String, MemberRecordDoc> = HashMap::new();
-    for chunk in distinct_member_numbers.chunks(IMPORT_COMMIT_LOOKUP_CHUNK_SIZE) {
-        let mut cursor = col
-            .find(doc! { "member_number": { "$in": chunk } })
-            .await?;
-        while let Some(existing_doc) = cursor.try_next().await? {
-            existing_by_member.insert(existing_doc.member_number.clone(), existing_doc);
+    let existing_members = if upsert_existing {
+        let mut existing_by_member: HashMap<String, MemberRecordDoc> = HashMap::new();
+        for chunk in distinct_member_numbers.chunks(IMPORT_COMMIT_LOOKUP_CHUNK_SIZE) {
+            let mut cursor = col
+                .find(doc! { "member_number": { "$in": chunk } })
+                .await?;
+            while let Some(existing_doc) = cursor.try_next().await? {
+                existing_by_member.insert(existing_doc.member_number.clone(), existing_doc);
+            }
         }
-    }
+        ExistingImportMembers::Upsert(existing_by_member)
+    } else {
+        let mut existing_numbers: HashSet<String> = HashSet::new();
+        for chunk in distinct_member_numbers.chunks(IMPORT_COMMIT_LOOKUP_CHUNK_SIZE) {
+            let mut cursor = col_raw
+                .find(doc! { "member_number": { "$in": chunk } })
+                .projection(doc! { "_id": 0, "member_number": 1 })
+                .await?;
+            while let Some(doc) = cursor.try_next().await? {
+                if let Ok(mn) = doc.get_str("member_number") {
+                    existing_numbers.insert(mn.to_string());
+                }
+            }
+        }
+        ExistingImportMembers::Skip(existing_numbers)
+    };
 
     let plan = stage_import_commit_rows(
         valid_rows,
-        existing_by_member,
+        existing_members,
         &auth,
         &target_village,
         &societies,
         &default_society,
-        upsert_existing,
         now,
         invalid_skipped,
     );
@@ -2457,19 +2547,10 @@ pub async fn import_commit(
         col.insert_many(chunk).await?;
     }
 
-    if !plan.to_replace.is_empty() {
-        stream::iter(plan.to_replace)
-            .map(|updated_doc| {
-                let col = col.clone();
-                async move {
-                    col.replace_one(doc! { "_id": updated_doc.id }, &updated_doc)
-                        .await?;
-                    Ok::<(), AppError>(())
-                }
-            })
-            .buffer_unordered(IMPORT_COMMIT_REPLACE_CONCURRENCY)
-            .try_collect::<Vec<()>>()
-            .await?;
+    for chunk in plan.to_replace.chunks(IMPORT_COMMIT_REPLACE_BATCH_SIZE) {
+        let cmd = build_replace_update_command(col.name(), chunk)?;
+        let resp = state.db.database.run_command(cmd).await?;
+        check_update_command_response(&resp, col.name())?;
     }
 
     Ok(Json(ImportCommitResponse {
@@ -3319,12 +3400,11 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
 
         let plan = stage_import_commit_rows(
             valid_rows,
-            HashMap::new(),
+            ExistingImportMembers::Upsert(HashMap::new()),
             &auth,
             "v1",
             std::slice::from_ref(&default_soc),
             &default_soc,
-            true,
             now,
             invalid_skipped,
         );
@@ -3336,6 +3416,127 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
         assert_eq!(plan.to_insert[0].member_name, "Second Dup");
         assert_eq!(plan.to_insert[0].sl_no, 6);
         assert_eq!(plan.to_insert[0].milk_quantity_liters, 20.0);
+
+        // Skip mode with HashSet of existing member numbers (no MemberRecordDoc required)
+        let skip_rows = vec![
+            make_row(10, "M-EXIST", "Existing Member", 15.0),
+            make_row(11, "M-NEW", "First New", 22.0),
+            make_row(12, "M-NEW", "Dup New Skipped", 30.0),
+        ];
+        let (valid_skip_rows, _, skip_invalid) = validate_import_rows(skip_rows);
+        let skip_plan = stage_import_commit_rows(
+            valid_skip_rows,
+            ExistingImportMembers::Skip(HashSet::from(["M-EXIST".to_string()])),
+            &auth,
+            "v1",
+            std::slice::from_ref(&default_soc),
+            &default_soc,
+            now,
+            skip_invalid,
+        );
+        assert_eq!(skip_plan.inserted, 1);
+        assert_eq!(skip_plan.updated, 0);
+        assert_eq!(skip_plan.skipped, 2);
+        assert_eq!(skip_plan.to_insert.len(), 1);
+        assert!(skip_plan.to_replace.is_empty());
+        assert_eq!(skip_plan.to_insert[0].member_number, "M-NEW");
+        assert_eq!(skip_plan.to_insert[0].member_name, "First New");
+    }
+
+    #[test]
+    fn build_replace_update_command_formats_full_document_replacement_batch() {
+        let now = Utc::now();
+        let doc1 = MemberRecordDoc {
+            id: ObjectId::new(),
+            village_id: "v1".to_string(),
+            society_id: "soc-1".to_string(),
+            society_name: "Society One".to_string(),
+            society_code: "SOC-1".to_string(),
+            sl_no: 1,
+            member_number: "M-001".to_string(),
+            member_name: "Producer One".to_string(),
+            milk_quantity_liters: 12.5,
+            milch_animals_in_milk: 2,
+            milch_animals_dry: 0,
+            services_count: 0,
+            received_services: Vec::new(),
+            search_tokens: Vec::new(),
+            services: BTreeMap::new(),
+            source_sheet: "Sheet1".to_string(),
+            remarks: Some("Keep".to_string()),
+            created_by: "admin".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        let cmd = build_replace_update_command("records_v1", std::slice::from_ref(&doc1)).unwrap();
+        assert_eq!(cmd.get_str("update").unwrap(), "records_v1");
+        assert!(!cmd.get_bool("ordered").unwrap());
+        let updates = cmd.get_array("updates").unwrap();
+        assert_eq!(updates.len(), 1);
+        let entry = updates[0].as_document().unwrap();
+        assert_eq!(
+            entry.get_document("q").unwrap().get_object_id("_id").unwrap(),
+            doc1.id
+        );
+        assert!(!entry.get_bool("upsert").unwrap());
+        assert!(!entry.get_bool("multi").unwrap());
+        let u = entry.get_document("u").unwrap();
+        assert_eq!(u.get_object_id("_id").unwrap(), doc1.id);
+        assert_eq!(u.get_str("member_number").unwrap(), "M-001");
+        assert_eq!(u.get_str("remarks").unwrap(), "Keep");
+    }
+
+    #[test]
+    fn check_update_command_response_rejects_write_errors_and_write_concern_errors() {
+        assert!(check_update_command_response(
+            &doc! { "ok": 1, "n": 2, "nModified": 2 },
+            "records_v1"
+        )
+        .is_ok());
+        assert!(check_update_command_response(
+            &doc! { "ok": 1, "n": 2, "nModified": 2, "writeErrors": [] },
+            "records_v1"
+        )
+        .is_ok());
+
+        let write_err = check_update_command_response(
+            &doc! {
+                "ok": 1,
+                "n": 1,
+                "nModified": 1,
+                "writeErrors": [
+                    { "index": 0, "code": 11000, "errmsg": "E11000 duplicate key error" }
+                ]
+            },
+            "records_v1",
+        )
+        .unwrap_err();
+        match write_err {
+            AppError::Internal(msg) => {
+                assert!(msg.contains("records_v1"), "unexpected error: {msg}");
+                assert!(msg.contains("11000"), "unexpected error: {msg}");
+                assert!(msg.contains("write error"), "unexpected error: {msg}");
+            }
+            other => panic!("expected AppError::Internal, got {other:?}"),
+        }
+
+        let wc_err = check_update_command_response(
+            &doc! {
+                "ok": 1,
+                "n": 2,
+                "nModified": 2,
+                "writeConcernError": { "code": 64, "errmsg": "waiting for replication timed out" }
+            },
+            "records_v1",
+        )
+        .unwrap_err();
+        match wc_err {
+            AppError::Internal(msg) => {
+                assert!(msg.contains("records_v1"), "unexpected error: {msg}");
+                assert!(msg.contains("writeConcernError"), "unexpected error: {msg}");
+            }
+            other => panic!("expected AppError::Internal, got {other:?}"),
+        }
     }
 
     #[test]

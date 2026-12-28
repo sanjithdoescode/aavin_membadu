@@ -3613,6 +3613,14 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
         assert_eq!(new_dup.created_by, "imp_soc1_user");
 
         // 3. skip_existing mode with existing key + duplicate new key in same payload
+        //    Enable per-DB profiling to verify the lookup runs as a covered index query
+        //    with projection { "_id": 0, "member_number": 1 } and docsExamined == 0.
+        ctx.db
+            .database
+            .run_command(doc! { "profile": 2 })
+            .await
+            .unwrap();
+
         let skip_csv = "\
 Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry\n\
 7020,BATCH-EXIST-01,Should Not Overwrite,1.0,1,0\n\
@@ -3639,6 +3647,35 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry\n\
         assert_eq!(body2["inserted"], 1);
         assert_eq!(body2["updated"], 0);
         assert_eq!(body2["skipped"], 2);
+
+        let profile_col = ctx
+            .db
+            .database
+            .collection::<mongodb::bson::Document>("system.profile");
+        let skip_find_profile = profile_col
+            .find_one(doc! {
+                "op": "query",
+                "command.find": "records_thirumanagalam",
+                "command.filter.member_number.$in": { "$exists": true }
+            })
+            .await
+            .unwrap()
+            .expect("expected profiled skip-mode member_number $in lookup");
+        let skip_proj = skip_find_profile
+            .get_document("command")
+            .unwrap()
+            .get_document("projection")
+            .expect("skip-mode lookup must specify a projection");
+        assert_eq!(skip_proj, &doc! { "_id": 0, "member_number": 1 });
+        let docs_examined = skip_find_profile
+            .get_i64("docsExamined")
+            .or_else(|_| skip_find_profile.get_i32("docsExamined").map(i64::from))
+            .unwrap_or(-1);
+        assert_eq!(
+            docs_examined, 0,
+            "skip-mode lookup should be a covered index query with docsExamined == 0, got {skip_find_profile:?}"
+        );
+        ctx.db.database.run_command(doc! { "profile": 0 }).await.unwrap();
 
         let skip_new = col
             .find_one(doc! { "member_number": "BATCH-SKIP-NEW" })
@@ -3712,6 +3749,12 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry\n\
             .and_then(|c| c.get_document("insert"))
             .and_then(|i| i.get_i64("total"))
             .unwrap_or(0);
+        let before_update_cmds = before_status
+            .get_document("metrics")
+            .and_then(|m| m.get_document("commands"))
+            .and_then(|c| c.get_document("update"))
+            .and_then(|u| u.get_i64("total"))
+            .unwrap_or(0);
 
         let (ct_mix, req_mix) = build_multipart_with_fields(
             &[("mode", "upsert"), ("village_id", "thirumanagalam")],
@@ -3742,6 +3785,12 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry\n\
             .and_then(|c| c.get_document("insert"))
             .and_then(|i| i.get_i64("total"))
             .unwrap_or(0);
+        let after_update_cmds = after_status
+            .get_document("metrics")
+            .and_then(|m| m.get_document("commands"))
+            .and_then(|c| c.get_document("update"))
+            .and_then(|u| u.get_i64("total"))
+            .unwrap_or(0);
 
         assert_eq!(st_mix, StatusCode::OK, "{}", String::from_utf8_lossy(&raw_mix));
         let mix_body: Value = serde_json::from_slice(&raw_mix).unwrap();
@@ -3749,13 +3798,19 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry\n\
         assert_eq!(mix_body["updated"], 500);
         assert_eq!(mix_body["skipped"], 0);
 
+        let update_cmds = after_update_cmds - before_update_cmds;
         eprintln!(
-            "import_commit 1000-row (500 new + 500 existing) elapsed={:?} query_ops={} insert_ops={} insert_cmds={} update_ops={}",
+            "import_commit 1000-row (500 new + 500 existing) elapsed={:?} query_ops={} insert_ops={} insert_cmds={} update_ops={} update_cmds={}",
             elapsed,
             after_query - before_query,
             after_insert - before_insert,
             after_insert_cmds - before_insert_cmds,
-            after_update - before_update
+            after_update - before_update,
+            update_cmds
+        );
+        assert!(
+            (1..50).contains(&update_cmds),
+            "expected batched update command (1 in isolation, far below 500), got update_cmds={update_cmds}"
         );
 
         let sample_updated = col
@@ -3775,6 +3830,83 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry\n\
         assert_eq!(sample_inserted.member_name, "New Producer 750");
         assert_eq!(sample_inserted.milk_quantity_liters, 19.25);
         assert_eq!(sample_inserted.services_count, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_import_commit_fails_on_batched_update_write_errors() {
+    use mongodb::bson::doc;
+
+    with_test_app(20, |ctx| async move {
+        let (admin_token, _) = login_as(&ctx.app, "admin", &admin_seed_password()).await;
+
+        let (create_st, _, create_body) = send_json(
+            &ctx.app,
+            Method::POST,
+            "/api/records",
+            Some(&admin_token),
+            Some(json!({
+                "village_id": "thirumanagalam",
+                "society_id": "thm-soc-01",
+                "sl_no": 9501,
+                "member_number": "WRITE-ERR-01",
+                "member_name": "Initial Member",
+                "milk_quantity_liters": 12.0,
+                "milch_animals_in_milk": 1,
+                "milch_animals_dry": 0
+            })),
+        )
+        .await;
+        assert_eq!(create_st, StatusCode::CREATED, "{create_body}");
+
+        // Attach a collection validator so MongoDB returns ok: 1 with a writeErrors entry
+        // during the batched update command when member_name is "TRIGGER-WRITE-ERROR".
+        ctx.db
+            .database
+            .run_command(doc! {
+                "collMod": "records_thirumanagalam",
+                "validator": {
+                    "member_name": { "$ne": "TRIGGER-WRITE-ERROR" }
+                },
+                "validationAction": "error",
+                "validationLevel": "strict"
+            })
+            .await
+            .unwrap();
+
+        let csv = "\
+Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry\n\
+9501,WRITE-ERR-01,TRIGGER-WRITE-ERROR,20.0,2,0\n";
+        let (ct, req) = build_multipart_with_fields(
+            &[("mode", "upsert"), ("village_id", "thirumanagalam")],
+            "file",
+            "write_error.csv",
+            csv.as_bytes(),
+        );
+        let (st, _, raw) = send_raw(
+            &ctx.app,
+            Method::POST,
+            "/api/records/import/commit",
+            Some(&admin_token),
+            Some(&ct),
+            req,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "writeErrors from batched update must fail the request instead of returning 200: {}",
+            String::from_utf8_lossy(&raw)
+        );
+
+        let col = ctx.db.records_collection("thirumanagalam");
+        let persisted = col
+            .find_one(doc! { "member_number": "WRITE-ERR-01" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.member_name, "Initial Member");
     })
     .await;
 }
