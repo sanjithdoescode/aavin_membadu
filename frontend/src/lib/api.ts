@@ -177,10 +177,24 @@ export async function deleteRecord(id: string, villageId?: string): Promise<{ de
   });
 }
 
-export async function bulkDeleteRecords(ids: string[], village_id?: string): Promise<{ deleted_count: number }> {
+export interface BulkDeleteBatch {
+  village_id: string;
+  ids: string[];
+}
+
+export async function bulkDeleteRecords(batches: BulkDeleteBatch[]): Promise<{ deleted_count: number }>;
+export async function bulkDeleteRecords(ids: string[], village_id?: string): Promise<{ deleted_count: number }>;
+export async function bulkDeleteRecords(
+  batchesOrIds: BulkDeleteBatch[] | string[],
+  village_id?: string,
+): Promise<{ deleted_count: number }> {
+  const payload =
+    batchesOrIds.length > 0 && typeof batchesOrIds[0] !== "string"
+      ? { batches: batchesOrIds as BulkDeleteBatch[] }
+      : { ids: batchesOrIds as string[], village_id };
   return request<{ deleted_count: number }>("/api/records/bulk-delete", {
     method: "POST",
-    body: JSON.stringify({ ids, village_id }),
+    body: JSON.stringify(payload),
   });
 }
 

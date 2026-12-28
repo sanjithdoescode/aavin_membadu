@@ -582,17 +582,19 @@ export function App() {
         await deleteRecord(targets[0].id, targets[0].village_id);
         showToast(`Deleted ${targets[0].member_name}`);
       } else {
-        // Group bulk deletions per village collection when admin selects across villages
+        // Group bulk deletions per village collection into a single request
         const byVillage = new Map<string, string[]>();
         for (const t of targets) {
           const list = byVillage.get(t.village_id) ?? [];
           list.push(t.id);
           byVillage.set(t.village_id, list);
         }
-        for (const [vid, ids] of byVillage.entries()) {
-          await bulkDeleteRecords(ids, vid);
-        }
-        showToast(`Deleted ${targets.length} records`);
+        const batches = Array.from(byVillage.entries(), ([village_id, ids]) => ({
+          village_id,
+          ids,
+        }));
+        const res = await bulkDeleteRecords(batches);
+        showToast(`Deleted ${res.deleted_count} records`);
       }
       setSelectedIds((prev) => prev.filter((id) => !targets.some((t) => t.id === id)));
       await refreshRecords({ forceSummary: true });

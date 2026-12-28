@@ -669,10 +669,20 @@ pub struct UpsertMemberRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct BulkDeleteBatch {
+    pub village_id: String,
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct BulkDeleteRequest {
+    #[serde(default)]
     pub ids: Vec<String>,
     #[serde(default)]
     pub village_id: Option<String>,
+    #[serde(default)]
+    pub batches: Option<Vec<BulkDeleteBatch>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
