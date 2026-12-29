@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
     future::Future,
     io::Cursor,
     sync::Arc,
@@ -641,6 +641,142 @@ fn compare_sort_key_values(
     }
 }
 
+/// Verifies that a collated per-village batch is non-decreasing under
+/// `compare_sort_key_values`. MongoDB uses English secondary collation
+/// (`locale: "en"`, `strength: 2`), which can differ from lowercase Unicode
+/// code-point order on diacritics or punctuation. If any adjacent pair is out
+/// of order, stably sorts only this batch and returns `true`.
+fn repair_collated_batch_order(candidates: &mut [SortKeyCandidate], desc: bool) -> bool {
+    let out_of_order = candidates
+        .windows(2)
+        .any(|w| compare_sort_key_values(&w[0].key, &w[1].key, desc) == std::cmp::Ordering::Greater);
+    if out_of_order {
+        candidates.sort_by(|a, b| compare_sort_key_values(&a.key, &b.key, desc));
+    }
+    out_of_order
+}
+
+#[cfg(test)]
+thread_local! {
+    static MERGE_KEY_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct MergeHeapEntry {
+    candidate: SortKeyCandidate,
+    batch_slot: usize,
+    pos_in_batch: usize,
+    desc: bool,
+}
+
+impl Ord for MergeHeapEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        #[cfg(test)]
+        MERGE_KEY_COMPARISONS.with(|c| c.set(c.get() + 1));
+
+        // BinaryHeap is a max-heap, so reverse the winner order to pop the
+        // smallest (best) entry first while preserving ascending village_idx
+        // and pos_in_batch tie-breaking even when `desc == true`.
+        compare_sort_key_values(&self.candidate.key, &other.candidate.key, self.desc)
+            .then_with(|| self.candidate.village_idx.cmp(&other.candidate.village_idx))
+            .then_with(|| self.pos_in_batch.cmp(&other.pos_in_batch))
+            .reverse()
+    }
+}
+
+impl PartialOrd for MergeHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for MergeHeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for MergeHeapEntry {}
+
+/// Merges pre-sorted per-village candidate batches using an early-stopping
+/// k-way min-heap, popping at most `offset.saturating_add(limit)` entries.
+fn merge_sorted_candidate_batches(
+    candidate_batches: Vec<(usize, Vec<SortKeyCandidate>)>,
+    offset: usize,
+    limit: usize,
+    desc: bool,
+) -> Vec<(usize, ObjectId)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let mut non_empty_batches: Vec<Vec<SortKeyCandidate>> = candidate_batches
+        .into_iter()
+        .filter_map(|(_, batch)| (!batch.is_empty()).then_some(batch))
+        .collect();
+
+    if non_empty_batches.is_empty() {
+        return Vec::new();
+    }
+
+    let total_candidates: usize = non_empty_batches.iter().map(Vec::len).sum();
+    if offset >= total_candidates {
+        return Vec::new();
+    }
+
+    if non_empty_batches.len() == 1 {
+        return non_empty_batches
+            .pop()
+            .unwrap()
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|c| (c.village_idx, c.id))
+            .collect();
+    }
+
+    let mut batch_iters: Vec<std::vec::IntoIter<SortKeyCandidate>> =
+        non_empty_batches.into_iter().map(Vec::into_iter).collect();
+
+    let mut heap = BinaryHeap::with_capacity(batch_iters.len());
+    for (batch_slot, iter) in batch_iters.iter_mut().enumerate() {
+        if let Some(candidate) = iter.next() {
+            heap.push(MergeHeapEntry {
+                candidate,
+                batch_slot,
+                pos_in_batch: 0,
+                desc,
+            });
+        }
+    }
+
+    let target_pops = offset.saturating_add(limit);
+    let mut winners = Vec::with_capacity(limit.min(total_candidates - offset));
+    let mut popped = 0usize;
+
+    while popped < target_pops {
+        let Some(entry) = heap.pop() else {
+            break;
+        };
+        if popped >= offset {
+            winners.push((entry.candidate.village_idx, entry.candidate.id));
+        }
+        popped += 1;
+
+        if popped < target_pops
+            && let Some(next_candidate) = batch_iters[entry.batch_slot].next()
+        {
+            heap.push(MergeHeapEntry {
+                candidate: next_candidate,
+                batch_slot: entry.batch_slot,
+                pos_in_batch: entry.pos_in_batch + 1,
+                desc,
+            });
+        }
+    }
+
+    winners
+}
+
 #[derive(Debug, Default)]
 struct SocietyAgg {
     records: usize,
@@ -852,8 +988,9 @@ async fn fetch_village_sort_keys(
     pipeline.push(doc! { "$limit": limit as i64 });
     pipeline.push(doc! { "$project": build_sort_key_projection(sort_key) });
 
+    let use_collation = needs_case_insensitive_collation(sort_key);
     let mut agg = col.aggregate(pipeline);
-    if needs_case_insensitive_collation(sort_key) {
+    if use_collation {
         agg = agg.collation(case_insensitive_collation());
     }
     let mut cursor = agg.with_type::<ProjectedSortKeyDoc>().await?;
@@ -882,6 +1019,9 @@ async fn fetch_village_sort_keys(
             village_idx,
             key,
         });
+    }
+    if use_collation {
+        repair_collated_batch_order(&mut candidates, desc);
     }
     let fetched = candidates.len();
     let _ = MULTI_VILLAGE_SORT_METRICS.try_with(|m| {
@@ -1347,7 +1487,7 @@ pub async fn list_records(
             .collect();
 
         // Phase 2a: fetch only (_id, precomputed sort key) per non-empty village.
-        let mut candidate_batches: Vec<(usize, Vec<SortKeyCandidate>)> =
+        let candidate_batches: Vec<(usize, Vec<SortKeyCandidate>)> =
             stream::iter(non_empty_villages)
                 .map(|(village_idx, vid, cap)| {
                     let db = state.db.clone();
@@ -1370,22 +1510,11 @@ pub async fn list_records(
                 .try_collect()
                 .await?;
 
-        candidate_batches.sort_by_key(|(village_idx, _)| *village_idx);
-
-        let total_candidates: usize = candidate_batches.iter().map(|(_, b)| b.len()).sum();
-        let mut candidates: Vec<SortKeyCandidate> = Vec::with_capacity(total_candidates);
-        for (_, batch) in candidate_batches {
-            candidates.extend(batch);
-        }
-
-        candidates.sort_by(|a, b| compare_sort_key_values(&a.key, &b.key, desc));
-
-        let winners: Vec<(String, ObjectId)> = candidates
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|c| (village_ids[c.village_idx].clone(), c.id))
-            .collect();
+        let winners: Vec<(String, ObjectId)> =
+            merge_sorted_candidate_batches(candidate_batches, offset, limit, desc)
+                .into_iter()
+                .map(|(village_idx, id)| (village_ids[village_idx].clone(), id))
+                .collect();
 
         // Phase 2b: hydrate only the winning <= limit full documents, grouped by village.
         hydrate_ordered_records(&state.db, &winners).await?
@@ -4054,5 +4183,307 @@ Sl. No.,Member Number,Member Name,Quantity of Milk Poured (Ltrs),In Milk,Dry,KCC
             "single-worker health check stalled for {max_health_latency:?} during heavy CPU jobs"
         );
         assert_eq!(semaphore.available_permits(), 2);
+    }
+
+    fn reference_flatten_and_sort(
+        mut candidate_batches: Vec<(usize, Vec<SortKeyCandidate>)>,
+        offset: usize,
+        limit: usize,
+        desc: bool,
+    ) -> (Vec<(usize, ObjectId)>, usize) {
+        candidate_batches.sort_by_key(|(village_idx, _)| *village_idx);
+        let total: usize = candidate_batches.iter().map(|(_, b)| b.len()).sum();
+        let mut flat = Vec::with_capacity(total);
+        for (_, batch) in candidate_batches {
+            flat.extend(batch);
+        }
+        let mut comparisons = 0usize;
+        flat.sort_by(|a, b| {
+            comparisons += 1;
+            compare_sort_key_values(&a.key, &b.key, desc)
+        });
+        let winners = flat
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|c| (c.village_idx, c.id))
+            .collect();
+        (winners, comparisons)
+    }
+
+    fn make_candidate(village_idx: usize, key: SortKeyValue) -> SortKeyCandidate {
+        SortKeyCandidate {
+            id: ObjectId::new(),
+            village_idx,
+            key,
+        }
+    }
+
+    #[test]
+    fn merge_sorted_candidate_batches_matches_flatten_and_sort_across_all_sort_keys() {
+        use chrono::TimeZone;
+
+        let base_ts = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let sort_keys = [
+            "name",
+            "member_number",
+            "society",
+            "milk",
+            "in_milk",
+            "dry",
+            "services",
+            "updated",
+        ];
+
+        for sort_key in sort_keys {
+            for desc in [false, true] {
+                // Construct 5 village batches with intentional ties across villages
+                // and within the same village, delivered out of village_idx order
+                // (simulating buffer_unordered).
+                let mut batches: Vec<(usize, Vec<SortKeyCandidate>)> = (0..5usize)
+                    .map(|v| {
+                        let mut items: Vec<SortKeyCandidate> = (0..12usize)
+                            .map(|i| {
+                                let bucket = (i * 3 + v) % 7;
+                                let key = match sort_key {
+                                    "name" => SortKeyValue::Text(format!("member-{bucket:02}")),
+                                    "member_number" => {
+                                        SortKeyValue::Text(format!("mdu-{bucket:03}"))
+                                    }
+                                    "society" => SortKeyValue::Society {
+                                        name_lower: format!("society-{}", bucket % 3),
+                                        sl_no: (i % 4) as i64,
+                                    },
+                                    "milk" => SortKeyValue::Float((bucket as f64) * 2.5),
+                                    "in_milk" => SortKeyValue::U32(bucket as u32),
+                                    "dry" => SortKeyValue::U32((bucket % 4) as u32),
+                                    "services" => SortKeyValue::U32((bucket * 2) as u32),
+                                    "updated" => SortKeyValue::DateTime(
+                                        base_ts + chrono::Duration::seconds((bucket as i64) * 60),
+                                    ),
+                                    _ => unreachable!(),
+                                };
+                                make_candidate(v, key)
+                            })
+                            .collect();
+                        // Pre-sort each village batch as MongoDB would.
+                        items.sort_by(|a, b| compare_sort_key_values(&a.key, &b.key, desc));
+                        (v, items)
+                    })
+                    .collect();
+
+                // Reverse batch arrival order to verify village_idx tie-breaking
+                // does not depend on input Vec ordering.
+                batches.reverse();
+
+                for (offset, limit) in [(0, 10), (5, 15), (25, 25), (55, 10), (60, 10), (0, 0)] {
+                    let (expected, _) =
+                        reference_flatten_and_sort(batches.clone(), offset, limit, desc);
+                    let actual =
+                        merge_sorted_candidate_batches(batches.clone(), offset, limit, desc);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for sort_key={sort_key}, desc={desc}, offset={offset}, limit={limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merge_sorted_candidate_batches_handles_tie_breaking_and_edge_cases() {
+        // Explicit tie-breaking: all keys identical across 3 villages and multiple
+        // positions within each village. Even when desc == true, village_idx and
+        // pos_in_batch must remain ascending to match stable slice::sort_by.
+        let mut tied_batches = Vec::new();
+        for v in [2usize, 0, 1] {
+            let batch = vec![
+                make_candidate(v, SortKeyValue::U32(42)),
+                make_candidate(v, SortKeyValue::U32(42)),
+                make_candidate(v, SortKeyValue::U32(42)),
+            ];
+            tied_batches.push((v, batch));
+        }
+
+        for desc in [false, true] {
+            let (expected, _) = reference_flatten_and_sort(tied_batches.clone(), 0, 9, desc);
+            let actual = merge_sorted_candidate_batches(tied_batches.clone(), 0, 9, desc);
+            assert_eq!(actual, expected);
+            let villages_order: Vec<usize> = actual.iter().map(|(v, _)| *v).collect();
+            assert_eq!(villages_order, vec![0, 0, 0, 1, 1, 1, 2, 2, 2]);
+        }
+
+        // All empty batches
+        let all_empty: Vec<(usize, Vec<SortKeyCandidate>)> =
+            vec![(0, Vec::new()), (1, Vec::new())];
+        assert!(merge_sorted_candidate_batches(all_empty, 0, 10, false).is_empty());
+
+        // Single non-empty batch mixed with empty batches (short-circuit path)
+        let single_batch = vec![
+            make_candidate(1, SortKeyValue::U32(10)),
+            make_candidate(1, SortKeyValue::U32(20)),
+            make_candidate(1, SortKeyValue::U32(30)),
+        ];
+        let mixed = vec![(0, Vec::new()), (1, single_batch), (2, Vec::new())];
+        let (expected, _) = reference_flatten_and_sort(mixed.clone(), 1, 2, false);
+        let actual = merge_sorted_candidate_batches(mixed.clone(), 1, 2, false);
+        assert_eq!(actual, expected);
+
+        // limit == 0
+        assert!(merge_sorted_candidate_batches(mixed.clone(), 0, 0, false).is_empty());
+
+        // offset >= total
+        assert!(merge_sorted_candidate_batches(mixed.clone(), 3, 5, false).is_empty());
+        assert!(merge_sorted_candidate_batches(mixed.clone(), 100, 5, false).is_empty());
+
+        // offset.saturating_add(limit) saturation
+        assert!(merge_sorted_candidate_batches(mixed.clone(), usize::MAX, 10, false).is_empty());
+        let (expected_sat, _) = reference_flatten_and_sort(mixed.clone(), 0, usize::MAX, false);
+        let actual_sat = merge_sorted_candidate_batches(mixed, 0, usize::MAX, false);
+        assert_eq!(actual_sat, expected_sat);
+    }
+
+    #[test]
+    fn repair_collated_batch_order_handles_diacritics_and_punctuation_parity() {
+        // Under MongoDB English secondary collation:
+        // - "é" sorts before "f" (whereas Unicode code points have 'f' < 'é')
+        // - "a-b" sorts before "aa" (whereas ASCII '-' (0x2D) < 'a' (0x61), and
+        //   punctuation-weighted variants like "aa" vs "a-b" can invert under ICU)
+        for desc in [false, true] {
+            // Simulate MongoDB collation order for Text keys that is inverted under
+            // Rust's lowercase code-point order.
+            let mut batch0 = if !desc {
+                vec![
+                    make_candidate(0, SortKeyValue::Text("a-b".to_string())),
+                    make_candidate(0, SortKeyValue::Text("aa".to_string())),
+                    make_candidate(0, SortKeyValue::Text("é".to_string())),
+                    make_candidate(0, SortKeyValue::Text("f".to_string())),
+                ]
+            } else {
+                vec![
+                    make_candidate(0, SortKeyValue::Text("f".to_string())),
+                    make_candidate(0, SortKeyValue::Text("é".to_string())),
+                    make_candidate(0, SortKeyValue::Text("aa".to_string())),
+                    make_candidate(0, SortKeyValue::Text("a-b".to_string())),
+                ]
+            };
+
+            let mut batch1 = if !desc {
+                vec![
+                    make_candidate(1, SortKeyValue::Text("aa".to_string())),
+                    make_candidate(1, SortKeyValue::Text("a-b".to_string())),
+                    make_candidate(1, SortKeyValue::Text("e".to_string())),
+                    make_candidate(1, SortKeyValue::Text("é".to_string())),
+                    make_candidate(1, SortKeyValue::Text("f".to_string())),
+                ]
+            } else {
+                vec![
+                    make_candidate(1, SortKeyValue::Text("f".to_string())),
+                    make_candidate(1, SortKeyValue::Text("é".to_string())),
+                    make_candidate(1, SortKeyValue::Text("e".to_string())),
+                    make_candidate(1, SortKeyValue::Text("a-b".to_string())),
+                    make_candidate(1, SortKeyValue::Text("aa".to_string())),
+                ]
+            };
+
+            // Reference flatten-and-sort on the raw batches (as the old code did).
+            let raw_batches = vec![(0, batch0.clone()), (1, batch1.clone())];
+            let (expected, _) = reference_flatten_and_sort(raw_batches, 0, 20, desc);
+
+            // Per-batch collation repair must detect the inversion and fix it.
+            assert!(
+                repair_collated_batch_order(&mut batch0, desc),
+                "expected batch0 to be repaired for desc={desc}"
+            );
+            assert!(
+                repair_collated_batch_order(&mut batch1, desc),
+                "expected batch1 to be repaired for desc={desc}"
+            );
+            // A second pass must find the batch already ordered.
+            assert!(!repair_collated_batch_order(&mut batch0, desc));
+            assert!(!repair_collated_batch_order(&mut batch1, desc));
+
+            let repaired_batches = vec![(1, batch1), (0, batch0)];
+            let actual = merge_sorted_candidate_batches(repaired_batches, 0, 20, desc);
+            assert_eq!(actual, expected, "collation parity failed for desc={desc}");
+        }
+
+        // Also verify Society collated keys with diacritics and sl_no tie-breaking.
+        let mut soc_batch = vec![
+            make_candidate(
+                0,
+                SortKeyValue::Society {
+                    name_lower: "école".to_string(),
+                    sl_no: 2,
+                },
+            ),
+            make_candidate(
+                0,
+                SortKeyValue::Society {
+                    name_lower: "farm".to_string(),
+                    sl_no: 1,
+                },
+            ),
+        ];
+        assert!(repair_collated_batch_order(&mut soc_batch, false));
+        assert!(!repair_collated_batch_order(&mut soc_batch, false));
+        if let SortKeyValue::Society { name_lower, .. } = &soc_batch[0].key {
+            assert_eq!(name_lower, "farm");
+        } else {
+            panic!("expected Society key");
+        }
+    }
+
+    #[test]
+    fn merge_comparison_count_scales_with_offset_plus_limit_times_log_v() {
+        let offset = 900usize;
+        let limit = 100usize;
+        let cap = offset + limit; // 1,000 per village
+
+        let build_batches = |num_villages: usize| -> Vec<(usize, Vec<SortKeyCandidate>)> {
+            (0..num_villages)
+                .map(|v| {
+                    let batch: Vec<SortKeyCandidate> = (0..cap)
+                        .map(|i| {
+                            // Deterministic interleaved keys across villages.
+                            let val = (i * num_villages + ((v * 37) % num_villages)) as u32;
+                            make_candidate(v, SortKeyValue::U32(val))
+                        })
+                        .collect();
+                    (v, batch)
+                })
+                .collect()
+        };
+
+        let batches_20 = build_batches(20);
+        let batches_100 = build_batches(100);
+
+        MERGE_KEY_COMPARISONS.with(|c| c.set(0));
+        let winners_20 = merge_sorted_candidate_batches(batches_20.clone(), offset, limit, false);
+        let merge_cmps_20 = MERGE_KEY_COMPARISONS.with(Cell::get);
+
+        let (expected_100, full_sort_cmps_100) =
+            reference_flatten_and_sort(batches_100.clone(), offset, limit, false);
+
+        MERGE_KEY_COMPARISONS.with(|c| c.set(0));
+        let winners_100 = merge_sorted_candidate_batches(batches_100, offset, limit, false);
+        let merge_cmps_100 = MERGE_KEY_COMPARISONS.with(Cell::get);
+
+        assert_eq!(winners_100, expected_100);
+        assert_eq!(winners_20.len(), limit);
+
+        // With V=100, cap=1000 (100,000 candidates), k-way merge should do
+        // dramatically fewer comparisons than flatten-and-sort (typically >30x fewer).
+        assert!(
+            merge_cmps_100 * 20 < full_sort_cmps_100,
+            "expected k-way merge comparisons ({merge_cmps_100}) to be at least 20x lower than full sort ({full_sort_cmps_100})"
+        );
+
+        // Scaling from V=20 to V=100 is 5x more villages, but log2(100)/log2(20)
+        // is only ~1.54x. Assert sub-linear scaling (< 2.5x growth).
+        assert!(
+            merge_cmps_100 * 10 < merge_cmps_20 * 25,
+            "expected logarithmic scaling in V: V=20 had {merge_cmps_20} cmps, V=100 had {merge_cmps_100} cmps"
+        );
     }
 }
