@@ -11,7 +11,7 @@ use mongodb::bson::{doc, oid::ObjectId};
 use serde::Deserialize;
 
 use crate::{
-    auth::{hash_password, AuthUser},
+    auth::{hash_password_async, AuthUser},
     error::AppError,
     models::{VillageUserDoc, VillageUserPublic},
     schema::{DEFAULT_DISTRICT_CODE, DEFAULT_UNION_CODE},
@@ -157,7 +157,7 @@ pub async fn create_user(
         };
 
     let now = Utc::now();
-    let password_hash = hash_password(&payload.password)?;
+    let password_hash = hash_password_async(payload.password).await?;
     let doc = VillageUserDoc {
         id: ObjectId::new(),
         username,

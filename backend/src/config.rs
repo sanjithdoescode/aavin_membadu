@@ -11,6 +11,13 @@ pub struct AppConfig {
     pub cors_origins: Vec<String>,
     pub login_max_attempts: u32,
     pub login_window_secs: u64,
+    pub max_concurrent_heavy_jobs: usize,
+}
+
+pub fn default_max_concurrent_heavy_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
 }
 
 fn generate_ephemeral_secret() -> String {
@@ -79,6 +86,12 @@ impl AppConfig {
             .filter(|&v| v > 0)
             .unwrap_or(60);
 
+        let max_concurrent_heavy_jobs = env::var("MAX_CONCURRENT_HEAVY_JOBS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(default_max_concurrent_heavy_jobs);
+
         Self {
             port,
             mongodb_uri,
@@ -87,6 +100,7 @@ impl AppConfig {
             cors_origins,
             login_max_attempts,
             login_window_secs,
+            max_concurrent_heavy_jobs,
         }
     }
 }

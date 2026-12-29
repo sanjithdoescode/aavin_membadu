@@ -95,6 +95,7 @@ async fn bench_get_analytics_sparse_services_and_custom_schemes() {
         cors_origins: vec!["http://127.0.0.1:5173".to_string()],
         login_max_attempts: 100,
         login_window_secs: 60,
+        max_concurrent_heavy_jobs: aavin_membadu_backend::config::default_max_concurrent_heavy_jobs(),
     };
 
     let state = init_app_state_with_config(config)
